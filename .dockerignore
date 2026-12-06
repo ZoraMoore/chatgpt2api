@@ -1,6 +1,6 @@
-.git/
-.runtime/
+.git
 .venv/
+.runtime/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -8,4 +8,8 @@ data/
 config.json
 .env
 .env.*
+frontend/
 docs/
+docker/
+experiments/
+AGENTS.md

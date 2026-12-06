@@ -100,6 +100,9 @@ class Sub2APIServerCreateRequest(BaseModel):
     password: str = ""
     api_key: str = ""
     group_id: str = ""
+    totp_secret: str = Field(default="", max_length=2048, repr=False)
+    auto_sync_enabled: bool = False
+    sync_interval_minutes: int = Field(default=5, ge=1, le=1440)
 
 
 class Sub2APIServerUpdateRequest(BaseModel):
@@ -109,6 +112,10 @@ class Sub2APIServerUpdateRequest(BaseModel):
     password: str | None = None
     api_key: str | None = None
     group_id: str | None = None
+    totp_secret: str | None = Field(default=None, max_length=2048, repr=False)
+    clear_totp_secret: bool = False
+    auto_sync_enabled: bool | None = None
+    sync_interval_minutes: int | None = Field(default=None, ge=1, le=1440)
 
 
 class Sub2APIImportRequest(BaseModel):
@@ -580,20 +587,19 @@ def create_router() -> APIRouter:
         has_api_key = bool(body.api_key.strip())
         if not has_login and not has_api_key:
             raise HTTPException(status_code=400, detail={"error": "email+password or api_key is required"})
-        server = sub2api_config.add_server(
-            name=body.name,
-            base_url=body.base_url,
-            email=body.email,
-            password=body.password,
-            api_key=body.api_key,
-            group_id=body.group_id,
-        )
+        try:
+            server = sub2api_config.add_server(**body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from None
         return {"server": sanitize_sub2api_server(server), "servers": sanitize_sub2api_servers(sub2api_config.list_servers())}
 
     @router.post("/api/sub2api/servers/{server_id}")
     async def update_sub2api_server(server_id: str, body: Sub2APIServerUpdateRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        server = sub2api_config.update_server(server_id, body.model_dump(exclude_none=True))
+        try:
+            server = sub2api_config.update_server(server_id, body.model_dump(exclude_none=True))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from None
         if server is None:
             raise HTTPException(status_code=404, detail={"error": "server not found"})
         return {"server": sanitize_sub2api_server(server), "servers": sanitize_sub2api_servers(sub2api_config.list_servers())}

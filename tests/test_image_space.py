@@ -57,12 +57,59 @@ class ScanTests(unittest.TestCase):
         self.assertEqual({}, self.client([{"items": [{**row("a"), "trashed_at": "date"}]}]).scan())
 
 
+    def test_long_file_names_survive_preview_delete_and_rescan(self):
+        for length in (1868, 4124, 4547, 7184):
+            with self.subTest(length=length):
+                name = "图" * (length - 4) + ".png"
+                client = self.client([
+                    {"items": [{**row("long"), "file_name": name}], "cursor": "next"},
+                    {"items": [row("other")], "cursor": None},
+                    {"success": True},
+                    {"items": [row("new")], "cursor": None},
+                ])
+                try:
+                    snapshot = client.scan()
+                except ImageSpaceError as exc:
+                    self.fail(f"上游长文件名不应中止预览：{exc}")
+                self.assertEqual(name, snapshot["long"]["file_name"])
+                progress = {}
+                clear_snapshot(client, snapshot, lambda **fields: progress.update(fields), sleep=lambda _: None)
+                deletion = client.post.call_args_list[2]
+                self.assertEqual(DELETE_PATH, deletion.args[0])
+                self.assertEqual(["long", "other"], [x["library_file_id"] for x in deletion.args[1]["files"]])
+                self.assertEqual(name, deletion.args[1]["files"][0]["file_name"])
+                self.assertEqual(2, progress["verified"])
+                self.assertEqual(0, progress["remaining"])
+
+    def test_file_name_length_still_has_an_upper_bound(self):
+        name = "图" * 65536
+        try:
+            snapshot = self.client([{"items": [{**row("a"), "file_name": name}]}]).scan()
+        except ImageSpaceError as exc:
+            self.fail(f"边界内的完整文件名应被保留：{exc}")
+        self.assertEqual(name, snapshot["a"]["file_name"])
+        with self.assertRaisesRegex(ImageSpaceError, "文件名") as error:
+            self.client([{"items": [{**row("a"), "file_name": name + "图"}]}]).scan()
+        self.assertNotIn(name, str(error.exception))
+
+    def test_non_string_file_names_are_rejected(self):
+        for name in (False, 0, [], {}, 1, ["name"], {"name": "a.png"}):
+            with self.subTest(name=name), self.assertRaises(ImageSpaceError):
+                self.client([{"items": [{**row("a"), "file_name": name}]}]).scan()
+
+    def test_missing_or_null_file_name_remains_optional(self):
+        for entry in ({"id": "a", "file_id": "file-a"}, {**row("a"), "file_name": None}):
+            with self.subTest(entry=entry):
+                self.assertEqual("", self.client([{"items": [entry]}]).scan()["a"]["file_name"])
+
+
 class DeleteTests(unittest.TestCase):
     def test_delayed_index_and_conflicts_are_verified_without_deleting_new_images(self):
         snapshot = {"a": item("a")}
         client = Mock()
         client.post.side_effect = [{}, {"files": [{"library_file_id": "a", "status_code": 200}]}]
-        client.scan.side_effect = [{"a": item("a"), "new": item("new")}, {"new": item("new")}]
+        client.scan.side_effect = [{"a": item("a"), "new": item("new")},
+                                   {"a": item("a"), "new": item("new")}, {"new": item("new")}]
         progress = {}
         clear_snapshot(client, snapshot, lambda **fields: progress.update(fields), sleep=lambda _: None)
         self.assertEqual(1, progress["verified"])
@@ -80,7 +127,7 @@ class DeleteTests(unittest.TestCase):
         with self.assertRaises(ImageSpaceError):
             clear_snapshot(client, {"a": item("a")}, lambda **f: progress.update(f), sleep=lambda _: None)
         self.assertEqual(4, client.post.call_count)
-        self.assertEqual(8, client.scan.call_count)
+        self.assertEqual(9, client.scan.call_count)
         self.assertEqual(0, progress["verified"])
         self.assertEqual(1, progress["accepted"])
 

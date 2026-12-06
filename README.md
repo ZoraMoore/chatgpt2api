@@ -2,13 +2,19 @@
 
 基于 FastAPI 的 ChatGPT API 兼容服务，包含账号池管理、OpenAI 兼容接口、图片任务和 Sub2API 账号导入能力。
 
+## 开发文档
+
+- **[统一功能开发文档](docs/development.md)**：总体架构、模块职责、完整接口、配置与数据、开发构建和验证方法。
+- **[项目开发规范](AGENTS.md)**：新增、修改、删除或重构模块时，必须在同一次交付中同步更新统一文档正文及维护记录；未同步不算完成。
+- 自动接口参考：服务根地址下的 `/docs`、`/redoc` 和 `/openapi.json`。
+
 ## 项目结构
 
 - `api/`、`services/`、`utils/`：服务端接口和业务实现。
 - `web_dist/`：服务端提供的静态前端资源。
 - `web/`：账号操作等兼容扩展。
 - `docs/`：功能说明、构建方法和通用验证流程。
-- `image-development` 分支另含 `frontend/`，用于构建统一左侧导航前端。
+- `frontend/`：可构建的前端源码；构建及发布步骤见统一功能开发文档。
 
 ## 配置与安全
 
@@ -20,10 +26,14 @@
 
 ## 构建与运行
 
-先核对所用分支的 Dockerfile 和 Compose 配置。Compose 中的本地镜像需要自行构建或替换为已经验证的镜像，仓库不分发个人部署镜像。
+本分支使用公开 Python 基础镜像和锁定依赖安装构建应用，不依赖个人服务器发布镜像。仓库包含 `application` 与 `verification` 构建阶段。新环境先从示例创建独立配置：
 
 ```bash
-docker build -t chatgpt2api:local .
+cp -n config.example.json config.json
+cp -n .env.example .env
+chmod 600 .env config.json
+# 编辑 .env，设置随机的 CHATGPT2API_AUTH_KEY 后继续
+docker build --target application -t chatgpt2api:local .
 docker compose config --quiet
 ```
 

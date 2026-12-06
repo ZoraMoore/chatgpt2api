@@ -20,5 +20,17 @@ __pycache__/
 .idea/
 .vscode/
 
-# 浏览器校验运行时（不含项目源码）
-/.runtime/sentinel/
+# 隔离语音实验的凭据、结果和运行状态
+.runtime/voice-lab/
+
+# 前端依赖与构建缓存
+**/node_modules/
+**/.next/
+frontend/out/
+*.tsbuildinfo
+
+# 私有运行材料与账号导出
+.runtime/
+*.har
+*.pem
+*.key

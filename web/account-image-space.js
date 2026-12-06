@@ -2,6 +2,11 @@
   'use strict';
   if (window.__accountOperationsMounted) return;
   window.__accountOperationsMounted = true;
+  if (document.body.hasAttribute('data-global-glass')) {
+    const stylesheet = document.createElement('link');
+    stylesheet.rel = 'stylesheet'; stylesheet.href = '/global-glass-compat.css?v=20261020';
+    document.head.append(stylesheet);
+  }
   const prefix = 'chatgpt2api:account-operations:';
   const state = { items: [], selected: [], busy: false, loaded: false };
   let cleanup, cleanupPromise, restored = false, deepLinkHandled = false;
@@ -54,16 +59,43 @@
   async function api(path, body, scope = 'operations') {
     const credential = await key();
     if (!credential) throw new Error('请先登录管理面板');
-    const response = await fetch('/api/accounts/' + scope + path, {
-      method: body === undefined ? 'GET' : 'POST', headers: {'Authorization':'Bearer ' + credential, 'Content-Type':'application/json'},
-      ...(body === undefined ? {} : {body: JSON.stringify(body)}),
-    });
-    const value = await response.json();
-    if (!response.ok) {
+    const controller = body === undefined ? new AbortController() : null;
+    const timeout = controller ? setTimeout(() => controller.abort(), 15000) : null;
+    let response;
+    try {
+      response = await fetch('/api/accounts/' + scope + path, {
+        method: body === undefined ? 'GET' : 'POST', headers: {'Authorization':'Bearer ' + credential, 'Content-Type':'application/json'},
+        ...(body === undefined ? {signal:controller.signal} : {body:JSON.stringify(body)}),
+      });
       if (response.status === 401) cachedKey = '';
-      const error = new Error(value.detail?.error || '请求失败，请重新登录或稍后重试'); error.status = response.status; throw error;
+      let value;
+      try { value = await response.json(); }
+      catch (parseError) {
+        if (controller?.signal.aborted) throw parseError;
+        // 代理错误页可能返回 HTML；禁止把正文或 JSON 解析器的原始输入片段展示给用户。
+        const error = new Error('服务返回非 JSON 响应（HTTP ' + response.status + '），请稍后重试');
+        error.status = response.status; error.invalidResponse = true;
+        error.retryable = ![401,403].includes(response.status); throw error;
+      }
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        const error = new Error('服务返回的响应格式异常（HTTP ' + response.status + '），请稍后重试');
+        error.status = response.status; error.invalidResponse = true;
+        error.retryable = ![401,403].includes(response.status); throw error;
+      }
+      if (!response.ok) {
+        const detail = typeof value.detail?.error === 'string' ? value.detail.error : '';
+        const error = new Error(detail || '请求失败（HTTP ' + response.status + '），请重新登录或稍后重试');
+        error.status = response.status; error.retryable = response.status >= 500 || [408,429].includes(response.status); throw error;
+      }
+      return value;
+    } catch (error) {
+      if (typeof error.status === 'number') throw error;
+      const failure = new Error(controller?.signal.aborted ? '读取进度超时，请稍后继续读取' : '网络连接异常，请稍后重试');
+      failure.status = response?.status || 0; failure.retryable = ![401,403].includes(failure.status);
+      failure.invalidResponse = true; throw failure;
+    } finally {
+      if (timeout !== null) clearTimeout(timeout);
     }
-    return value;
   }
   function hasStoredCleanup() {
     try { return !!sessionStorage.getItem('account-image-cleanup-task'); } catch (_) { return false; }
@@ -73,7 +105,7 @@
     if (node) node.hidden = !(cleanup?.hasTask() || hasStoredCleanup());
   }
   async function ensureCleanup() {
-    if (!cleanupPromise) cleanupPromise = import('/account-image-cleanup.js?v=f58a63366325').then(module => {
+    if (!cleanupPromise) cleanupPromise = import('/account-image-cleanup.js?v=f30c1b859632').then(module => {
       cleanup = module.createCleanupController({dialog, request:(path,body)=>api(path,body,'image-space'), onChange:taskButton});
       return cleanup;
     }).catch(error=>{cleanupPromise=null;throw error;});
@@ -99,6 +131,7 @@
     node.disabled = disabled; node.dataset.unavailable = String(disabled); node.onclick = handler; return node;
   }
   async function preferences(fields) {
+    if (selectedRefs.length > 20) { message('该操作单次最多处理 20 个账号，请减少选择后重试。'); return; }
     if (fields.image_cleanup_enabled === true && !window.confirm('对所选账号开启每天自动清理：仅将 7 天前的图片移入最近删除，首次执行在 24 小时后。是否开启？')) return;
     busy(true);
     try {
@@ -111,9 +144,11 @@
     finally { busy(false); }
   }
   async function refresh() {
+    if (selectedRefs.length > 20) { message('手动刷新单次最多处理 20 个账号，请减少选择后重试。'); return; }
     busy(true); message('正在通过 Refresh Token 刷新所选账号，请稍候…');
     try {
       const job = await api('/refresh', {account_ids:selectedRefs});
+      window.dispatchEvent(new CustomEvent('chatgpt2api:job-created', {detail:{kind:'account-refresh',id:job.id}}));
       const deadline = Date.now() + 20 * 60 * 1000;
       let result;
       do {
@@ -138,7 +173,9 @@
       const section = document.createElement('section'); section.className = 'account-op-summary';
       const label = document.createElement('strong'); label.textContent = item.label;
       const expiry = document.createElement('div'); expiry.textContent = 'Access Token 到期：' + formatTime(item.expires_at) + '（北京时间）';
-      const refreshState = document.createElement('div'); refreshState.textContent = 'Refresh Token：' + (item.has_refresh_token ? '已保存' : '缺失') + ' · 自动刷新：' + (item.auto_refresh_token ? '开启' : '关闭');
+      const refreshState = document.createElement('div'); refreshState.textContent = item.refresh_owner === 'sub2api'
+        ? '由 Sub2API 统一续期 · 本站仅保存 Access Token'
+        : 'Refresh Token：' + (item.has_refresh_token ? '已保存' : '缺失') + ' · 自动刷新：' + (item.auto_refresh_token ? '开启' : '关闭');
       const cleanup = document.createElement('div'); cleanup.textContent = '自动清理：' + (item.image_cleanup_enabled ? '开启 · 下次 ' + formatTime(item.cleanup_next_at) : '关闭');
       section.append(label, expiry, refreshState, cleanup);
       if (item.quota_state) {
@@ -160,7 +197,7 @@
       button('手动刷新 Access Token', refresh, !available || selected.length > 20 || selected.every(item => !item.has_refresh_token)),
       button('开启每日自动清理（保留 7 天）', () => preferences({image_cleanup_enabled:true}), !available || selected.length > 20),
       button('关闭每日自动清理', () => preferences({image_cleanup_enabled:false}), !available || selected.length > 20),
-      button('开启到期自动刷新', () => preferences({auto_refresh_token:true}), !available || selected.length > 20),
+      button('开启到期自动刷新', () => preferences({auto_refresh_token:true}), !available || selected.length > 20 || selected.some(item => item.refresh_owner === 'sub2api')),
       button('关闭到期自动刷新', () => preferences({auto_refresh_token:false}), !available || selected.length > 20),
     );
   }
@@ -202,7 +239,7 @@
         let expiry = info.querySelector('.account-token-expiry');
         if (!expiry) { expiry = document.createElement('div'); expiry.className = 'account-token-expiry'; info.append(expiry); }
         text(expiry, 'Token 到期：' + formatTime(item.expires_at) + '（北京）\n' +
-          (item.has_refresh_token ? 'RT 已保存' : 'RT 缺失') + ' · 自动刷新' + (item.auto_refresh_token ? '开' : '关') + ' · 自动清理' + (item.image_cleanup_enabled ? '开' : '关'));
+          (item.refresh_owner === 'sub2api' ? 'AT 由 Sub2API 同步 · 不保存 RT' : (item.has_refresh_token ? 'RT 已保存' : 'RT 缺失') + ' · 自动刷新' + (item.auto_refresh_token ? '开' : '关')) + ' · 自动清理' + (item.image_cleanup_enabled ? '开' : '关'));
         let quota = info.querySelector('.account-quota-limit');
         if (item.quota_state) {
           if (!quota) { quota = document.createElement('div'); quota.className = 'account-quota-limit'; info.append(quota); }
@@ -211,7 +248,7 @@
       }
     }
     const heading = Array.from(document.querySelectorAll('h1')).find(el => el.textContent === '号池管理');
-    const toolbar = heading?.parentElement?.parentElement?.lastElementChild;
+    const toolbar = document.getElementById('account-page-actions') || heading?.parentElement?.parentElement?.lastElementChild;
     if (toolbar && !document.getElementById('account-batch-operations')) {
       const entry = button('批量操作', () => open(state.selected)); entry.id = 'account-batch-operations'; toolbar.append(entry);
     }

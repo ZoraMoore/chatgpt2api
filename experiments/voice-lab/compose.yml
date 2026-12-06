@@ -1,0 +1,37 @@
+name: chatgpt2api-voice-lab
+services:
+  voice-lab:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${VOICE_LAB_BASE_IMAGE:?请指定已核验的生产基线镜像}
+    image: local/security/chatgpt2api-voice-lab:20261022
+    container_name: chatgpt2api-voice-lab
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8092:8080"
+    env_file:
+      - ../../.runtime/voice-lab/lab.env
+    volumes:
+      - ../../.runtime/voice-lab/account.json:/run/secrets/account.json:ro
+      - ../../.runtime/voice-lab/results:/results
+    read_only: true
+    tmpfs:
+      - /tmp:rw,size=64m,mode=1777
+    cpus: 1
+    mem_limit: 768m
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).read()"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

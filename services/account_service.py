@@ -137,6 +137,8 @@ class AccountService:
             if limit and limit.get("state") in ("probing", "probe_ready"):
                 # 进程内验证槽不会跨重启存活；重新查询后才允许下一次业务验证。
                 account["image_limit"] = {**limit, "state": "awaiting_check", "next_check_at": 0}
+        if any(self._source_access_only(item) != item for item in accounts if isinstance(item, dict)):
+            self.storage.save_accounts(list(loaded.values()))
         return loaded
 
     def _save_accounts(self) -> None:
@@ -222,13 +224,37 @@ class AccountService:
                     return plan
         return None
 
+    @staticmethod
+    def is_sub2api_managed(item: dict | None) -> bool:
+        return isinstance(item, dict) and (isinstance(item.get("sub2api"), dict) or item.get("refresh_owner") == "sub2api")
+
+    @classmethod
+    def _source_access_only(cls, item: dict) -> dict:
+        if not cls.is_sub2api_managed(item):
+            return item
+        forbidden = {"refresh_token", "refreshtoken", "id_token", "idtoken", "password"}
+        def clean(value):
+            if isinstance(value, dict):
+                return {key: clean(val) for key, val in value.items() if str(key).lower() not in forbidden}
+            if isinstance(value, list):
+                return [clean(val) for val in value]
+            return value
+        return {**clean(item), "refresh_owner": "sub2api", "auto_refresh_token": False}
+
+    @staticmethod
+    def _sub2api_account_name(metadata: object) -> str:
+        if not isinstance(metadata, dict):
+            return ""
+        name = metadata.get("name")
+        return name.strip() if isinstance(name, str) and len(name) <= 1024 else ""
+
     def _normalize_account(self, item: dict) -> dict | None:
         if not isinstance(item, dict):
             return None
         access_token = item.get("access_token") or item.get("accessToken") or ""
         if not access_token:
             return None
-        normalized = dict(item)
+        normalized = dict(self._source_access_only(item))
         normalized.pop("accessToken", None)
         normalized["access_token"] = access_token
         if str(normalized.get("type") or "").strip().lower() == "codex":
@@ -238,6 +264,10 @@ class AccountService:
         normalized["status"] = normalized.get("status") or "正常"
         normalized["quota"] = max(0, int(normalized.get("quota") if normalized.get("quota") is not None else 0))
         normalized["email"] = normalized.get("email") or None
+        # 原站管理名称与登录邮箱是两类信息，资料刷新和旧账号加载都应保留原站名称。
+        source_name = self._sub2api_account_name(normalized.get("sub2api"))
+        if source_name:
+            normalized["name"] = source_name
         normalized["user_id"] = normalized.get("user_id") or None
         normalized["proxy"] = str(normalized.get("proxy") or "").strip()
         source_type = normalized.get("source_type")
@@ -575,6 +605,8 @@ class AccountService:
             resolved_token, account = self._get_account_for_token(access_token)
             if not account:
                 return access_token
+            if self.is_sub2api_managed(account):
+                return str(account.get("access_token") or resolved_token)
             if self._is_firefly_account(account):
                 return self._refresh_firefly_access_token(resolved_token, account, force=force, event=event)
             active_token = str(account.get("access_token") or resolved_token or access_token)
@@ -910,7 +942,7 @@ class AccountService:
                     "code": auth_code,
                     "redirect_uri": platform_oauth_redirect_uri,
                 },
-                verify=False,
+                verify=True,
                 timeout=60,
             )
             
@@ -1234,6 +1266,10 @@ class AccountService:
             self._save_accounts()
 
     def remove_invalid_token(self, access_token: str, event: str, quiet: bool = False) -> bool:
+        if self.is_sub2api_managed(self.get_account(access_token)):
+            # 等待源站下发新 AT，不能删除稳定来源绑定和累计统计。
+            self.update_account(access_token, {"status": "异常", "quota": 0}, quiet=quiet)
+            return False
         if active_image_limit(self.get_account(access_token)):
             # 冷却/到期复查失败属于可恢复限额流程，不能走失效账号自动删除。
             return False
@@ -1331,6 +1367,9 @@ class AccountService:
             item = {**credentials, "sub2api": metadata, "source_type": "codex",
                     "email": credentials.get("email") or claims.get("email") or metadata.get("name"),
                     "type": credentials.get("plan_type") or credentials.get("account_plan") or "free"}
+            source_name = AccountService._sub2api_account_name(metadata)
+            if source_name:
+                item["name"] = source_name
         for key in ("access_token", "accessToken", "refresh_token", "id_token"):
             value = item.get(key)
             if value is not None and (not isinstance(value, str) or len(value) > 65536
@@ -1340,6 +1379,9 @@ class AccountService:
         if not access_token:
             return None
         payload = dict(item)
+        if AccountService.is_sub2api_managed(payload):
+            payload.pop("web_session_token", None)
+            payload.pop("sessionToken", None)
         payload.pop("accessToken", None)
         payload["access_token"] = access_token
         if "sessionToken" in payload or "web_session_token" in payload:
@@ -1370,7 +1412,7 @@ class AccountService:
                 payload["type"] = "firefly"
         if payload.get("plan_type") and not payload.get("type"):
             payload["type"] = str(payload.get("plan_type") or "").strip()
-        return payload
+        return AccountService._source_access_only(payload)
 
     @classmethod
     def _import_identity(cls, account: dict) -> tuple[str, str] | None:
@@ -1380,10 +1422,18 @@ class AccountService:
         auth = claims.get("https://api.openai.com/auth") or {}
         if not isinstance(auth, dict):
             auth = {}
-        user = str(auth.get("chatgpt_user_id") or account.get("user_id") or account.get("email") or claims.get("email") or "").lower()
-        organization = str(auth.get("chatgpt_account_id") or account.get("account_id") or "")
+        user = str(auth.get("chatgpt_user_id") or account.get("chatgpt_user_id") or account.get("user_id") or account.get("email") or claims.get("email") or "").lower()
+        organization = str(auth.get("chatgpt_account_id") or account.get("chatgpt_account_id") or account.get("account_id") or "")
         # 不能仅凭邮箱合并不同工作区；身份不完整时维持按 token 匹配。
         return (user, organization) if user and organization else None
+
+    @staticmethod
+    def _sub2api_binding(account: dict) -> tuple[str, str] | None:
+        source = account.get("sub2api")
+        if not isinstance(source, dict):
+            return None
+        server_id, account_id = str(source.get("server_id") or ""), str(source.get("id") or "")
+        return (server_id, account_id) if server_id and account_id else None
 
     def add_account_items(self, items: list[dict]) -> dict:
         payloads = [
@@ -1411,26 +1461,56 @@ class AccountService:
             if not access_token:
                 continue
             current = deduped.get(access_token, {})
+            if current and self._sub2api_binding(current) and self._sub2api_binding(payload) and self._sub2api_binding(current) != self._sub2api_binding(payload):
+                old_binding, new_binding = self._sub2api_binding(current), self._sub2api_binding(payload)
+                if (old_binding[0] != new_binding[0] or self._import_identity(current) != self._import_identity(payload)
+                        or self._sub2api_account_name(current.get("sub2api")) != self._sub2api_account_name(payload.get("sub2api"))):
+                    raise ValueError("源站多个不同账号共用同一 AT，请在源站去重后同步")
+                aliases = sorted(set([old_binding[1], new_binding[1], *current["sub2api"].get("alias_ids", [])]))
+                payload = {**payload, "sub2api": {**payload["sub2api"], "id": aliases[0], "alias_ids": aliases}}
             deduped[access_token] = {**current, **payload, "access_token": access_token}
 
         if not deduped:
             return {"added": 0, "skipped": 0, "items": self.list_accounts()}
 
         with self._lock:
+            # 先校验全部来源绑定，避免错误账号身份在部分写入后才被发现。
+            for payload in deduped.values():
+                binding = self._sub2api_binding(payload)
+                if binding:
+                    same_token = self._accounts.get(self._account_payload_token(payload))
+                    if same_token and self._sub2api_binding(same_token) and self._sub2api_binding(same_token) != binding:
+                        previous = self._sub2api_binding(same_token)
+                        if previous[0] != binding[0] or previous[1] not in payload.get("sub2api", {}).get("alias_ids", []):
+                            raise ValueError("该 AT 已绑定其他源站账号，已停止更新")
+                    for existing in self._accounts.values():
+                        if self._sub2api_binding(existing) == binding:
+                            old_identity, new_identity = self._import_identity(existing), self._import_identity(payload)
+                            if old_identity and new_identity and old_identity != new_identity:
+                                raise ValueError("源站账号身份与本地绑定不一致，已停止更新")
             added = 0
             skipped = 0
             for access_token, payload in deduped.items():
                 current = self._accounts.get(access_token)
                 if current is None:
                     identity = self._import_identity(payload)
+                    binding = self._sub2api_binding(payload)
                     matches = [(key, value) for key, value in self._accounts.items()
-                               if identity is not None and self._import_identity(value) == identity]
+                               if binding is not None and self._sub2api_binding(value) == binding]
+                    if not matches:
+                        matches = [(key, value) for key, value in self._accounts.items()
+                                   if identity is not None and self._import_identity(value) == identity
+                                   and (binding is None or self._sub2api_binding(value) is None)]
                     if len(matches) == 1:
                         previous_token, current = matches[0]
                         old_issued = self._token_issued_at(previous_token)
                         incoming_issued = self._token_issued_at(access_token)
                         if old_issued and incoming_issued and incoming_issued < old_issued:
                             self._token_aliases[access_token] = previous_token
+                            if binding:
+                                # 源站 AT 比本地旧时仍补齐稳定来源绑定，保留更新的本地 AT 和使用统计。
+                                self._accounts[previous_token] = self._normalize_account({**current,
+                                    "sub2api": payload["sub2api"], "last_source_sync_at": payload.get("last_source_sync_at")})
                             skipped += 1
                             continue
                         self._accounts.pop(previous_token)
@@ -1449,6 +1529,13 @@ class AccountService:
                 else:
                     skipped += 1
                 incoming = dict(payload)
+                if self.is_sub2api_managed(incoming):
+                    for key in ("management_id", "success", "fail", "proxy", "image_cleanup_enabled", "quota"):
+                        if key in current:
+                            incoming.pop(key, None)
+                    if current.get("access_token") != access_token and current.get("status") == "异常" and current.get("last_invalid_at"):
+                        incoming.update(status="正常", invalid_count=0, last_invalid_at=None,
+                                        last_refresh_error=None, last_refresh_error_at=None)
                 if current.get("image_limit"):
                     incoming.pop("image_limit", None)
                     incoming.pop("image_limit_events", None)
@@ -1513,7 +1600,7 @@ class AccountService:
             account = self._normalize_account({**current, **updates, "access_token": access_token})
             if account is None:
                 return None
-            if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts and not account.get("image_limit"):
+            if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts and not account.get("image_limit") and not self.is_sub2api_managed(account):
                 self._accounts.pop(access_token, None)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})

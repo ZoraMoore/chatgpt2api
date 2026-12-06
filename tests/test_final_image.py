@@ -71,6 +71,23 @@ class FinalImageTests(unittest.TestCase):
             list(stream_image_outputs(backend, ConversationRequest(model="gpt-image-2.5", prompt="测试")))
         backend.resolve_conversation_image_urls.assert_not_called()
 
+    def test_captured_model_selected_toolchain_requires_final_delivery(self):
+        # 2026-10-15 导出的片段包含上游自主选择的工具链，但缺少最终消息和结束事件。
+        payloads = json.loads((Path(__file__).parent / "fixtures/web_toolchain_partial_sse.json").read_text())
+        tracker = self.tracker(payloads)
+        self.assertTrue(tracker.generated)
+        self.assertTrue(tracker.postprocessing)
+        self.assertTrue(tracker.code_tool_after_image)
+        self.assertEqual(4, tracker.tools["container.exec"])
+        self.assertEqual(2, tracker.tools["container.open_image"])
+        self.assertFalse(tracker.is_complete())
+        self.assertEqual([], tracker.paths())
+        backend = self.backend(payloads)
+        with self.assertRaisesRegex(ImageGenerationError, "尚未完整交付"):
+            list(stream_image_outputs(backend, ConversationRequest(model="gpt-image-2.5", prompt="测试")))
+        backend.resolve_conversation_image_urls.assert_not_called()
+        backend.download_final_sandbox_images.assert_not_called()
+
     def test_final_without_stream_completion_is_not_complete(self):
         payloads = [p for p in self.payloads if p != "[DONE]" and json.loads(p).get("type") != "message_stream_complete"]
         self.assertFalse(self.tracker(payloads).is_complete())

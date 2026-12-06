@@ -15,7 +15,9 @@ from services.firefly import models as firefly_models
 from services.proxy_service import proxy_settings
 from utils.log import logger
 
-WEB_IMAGE_MODELS = {"gpt-image-2", "gpt-image-2.5"}
+# 具名 2.6 型号是上游真实 slug，必须走 Web 会话原样透传。
+WEB_IMAGE_26_MODELS = frozenset({"gpt-image-2.6-sunburst", "gpt-image-2.6-flare"})
+WEB_IMAGE_MODELS = {"gpt-image-2", "gpt-image-2.5"} | WEB_IMAGE_26_MODELS
 IMAGE_MODEL_PLAN_TYPES = ("plus", "team", "pro")
 CODEX_IMAGE_MODEL = "codex-gpt-image-2"
 BASE_IMAGE_MODELS = WEB_IMAGE_MODELS | {CODEX_IMAGE_MODEL}
@@ -124,6 +126,12 @@ def split_image_model(model: object) -> tuple[str | None, str | None]:
             if base_model == CODEX_IMAGE_MODEL:
                 return plan_type, base_model
     return None, None
+
+
+def resolve_image_transport(model: object, transport: str) -> str:
+    """新具名型号采用已实现的 Web 协议；旧型号继续使用请求捕获的模式。"""
+    _, base_model = split_image_model(model)
+    return "conversation" if base_model in WEB_IMAGE_26_MODELS else transport
 
 
 def is_firefly_image_model(model: object) -> bool:

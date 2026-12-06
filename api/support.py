@@ -70,8 +70,9 @@ def sanitize_cpa_pools(pools: list[dict]) -> list[dict]:
 def sanitize_sub2api_server(server: dict | None) -> dict | None:
     if not isinstance(server, dict):
         return None
-    sanitized = {key: value for key, value in server.items() if key not in {"password", "api_key"}}
+    sanitized = {key: value for key, value in server.items() if key not in {"password", "api_key", "totp_secret", "totp_secret_encrypted"}}
     sanitized["has_api_key"] = bool(str(server.get("api_key") or "").strip())
+    sanitized["has_totp_secret"] = bool(server.get("totp_secret_encrypted"))
     return sanitized
 
 
