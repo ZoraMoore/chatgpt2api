@@ -1,6 +1,6 @@
 # chatgpt2api 统一功能开发文档
 
-最近维护：2026-12-07（北京时间）。维护基线：`chatgpt2api` 当前应用源码与 GitHub 发布副本。
+最近维护：2026-12-07（北京时间）。维护基线：测试站最新源码的 GitHub 发布副本，包含尚未进入线上运行镜像的图片存储与图像空间修复。源码发布不表示生产或测试实例已经部署。
 
 本文面向后续开发、排障和交接，统一记录本项目的模块、功能、接口及开发约束。源码定位使用“文件 / 类或函数 / 行号”；行号是本次核对位置，修改后需同步维护。运行配置、账号数量、模型可用性、镜像和测试结果会变化，不把历史发布记录当作当前运行结论。
 
@@ -96,26 +96,29 @@ flowchart TD
 | 应用装配 | [api/app.py](../api/app.py) `create_app:23` | 生命周期、路由注册、CORS、交付跟踪中间件、静态资源 |
 | HTTP 业务入口 | [api/ai.py](../api/ai.py)、[api/image_tasks.py](../api/image_tasks.py) | 校验请求、鉴权、捕获生图模式、审核、线程池调用与任务提交 |
 | 管理入口 | [api/accounts.py](../api/accounts.py)、[api/system.py](../api/system.py) | 账号、密钥、配置、外部来源、图片和备份等管理接口 |
-| 鉴权 | [api/support.py](../api/support.py) `require_identity:30`、[services/auth_service.py](../services/auth_service.py) | Bearer 密钥解析、管理员/用户权限、普通密钥哈希存储和撤销 |
+| 鉴权 | [api/support.py](../api/support.py) `require_identity:31`、[services/auth_service.py](../services/auth_service.py) | Bearer 密钥解析、管理员/用户权限、普通密钥哈希存储和撤销 |
 | 配置 | [services/config.py](../services/config.py) `ConfigStore:350` | 默认值、环境覆盖、规范化、持久化、存储后端创建 |
-| 账号池 | [services/account_service.py](../services/account_service.py) `AccountService:28` | 账号标准化、凭据刷新、候选选择、并发槽、额度和运行统计 |
+| 账号池 | [services/account_service.py](../services/account_service.py) `AccountService:65` | 账号标准化、凭据刷新、候选选择、并发槽、额度和运行统计 |
 | 账号批量操作 | [services/account_operations.py](../services/account_operations.py)、[api/account_operations.py](../api/account_operations.py) | 不透明账号引用、偏好更新、异步刷新作业 |
 | OAuth 与网页会话 | [services/oauth_login_service.py](../services/oauth_login_service.py)、[services/openai_oauth.py](../services/openai_oauth.py)、[services/web_session.py](../services/web_session.py) | OAuth 开始/完成、令牌交换、Session 导入及会话信息处理 |
 | CPA | [services/cpa_service.py](../services/cpa_service.py) | CPA 连接配置、远程文件列表、选中账号导入和进度 |
 | Sub2API | [services/sub2api_service.py](../services/sub2api_service.py)、[services/sub2api_session_service.py](../services/sub2api_session_service.py)、[services/sub2api_totp.py](../services/sub2api_totp.py) | 连接、登录、分组/账号查询、导入、同步与 TOTP |
 | 上游访问 | [services/openai_backend_api.py](../services/openai_backend_api.py) `OpenAIBackendAPI:155` | HTTP 会话、模型、文件上传下载、会话提交、图片传输分流及文件导出 |
 | 普通生图传输 | [services/webimage_conversation_transport.py](../services/webimage_conversation_transport.py) | WebImage 上传、准备和单次会话提交；与语音协议隔离 |
-| 语音生图传输 | [services/voice_image_transport.py](../services/voice_image_transport.py) `VoiceImageSession:95`、`stream_voice_image:510` | WebRTC 生命周期、静音音轨、数据通道提交、超时与受限断线恢复 |
+| 语音生图传输 | [services/voice_image_transport.py](../services/voice_image_transport.py) `VoiceImageSession:95`、`stream_voice_image:515` | WebRTC 生命周期、静音音轨、数据通道提交、超时与受限断线恢复 |
 | 语音协议辅助 | [services/voice_protocol.py](../services/voice_protocol.py)、[services/voice_delta.py](../services/voice_delta.py) | 会话参数、SDP 兼容、事件编解码和增量合并 |
 | Firefly | [services/firefly/provider.py](../services/firefly/provider.py)、[services/firefly/pool.py](../services/firefly/pool.py)、[services/firefly/client.py](../services/firefly/client.py) | 独立提供方选号、鉴权、请求和结果统计；型号见 `models.py` |
 | 协议适配 | [services/protocol/](../services/protocol/) | Chat、Responses、Messages、Images、Search 的输入输出转换 |
-| 会话与图片执行 | [services/protocol/conversation.py](../services/protocol/conversation.py) `ConversationRequest:337`、`_generate_single_image_impl:1911` | 统一请求上下文、选号、生成、分支判断、计数与资源释放 |
+| 会话与图片执行 | [services/protocol/conversation.py](../services/protocol/conversation.py) `ConversationRequest:343`、`_generate_single_image_impl:1982` | 统一请求上下文、选号、生成、分支判断、计数与资源释放 |
 | 图片工作池 | [services/image_execution.py](../services/image_execution.py) `ImageWorkPool:15` | 各图片入口共享工作线程；内层调用原地执行，避免重复占槽死锁 |
 | 流恢复 | [services/image_generation_stream.py](../services/image_generation_stream.py) | 有限流读取、原会话 GET 恢复、提交身份和工具完成检查 |
 | 最终交付 | [services/protocol/final_image.py](../services/protocol/final_image.py)、[terminal_image_delivery.py](../services/protocol/terminal_image_delivery.py)、[image_delivery.py](../services/protocol/image_delivery.py) | 跟踪本轮最终结果、选择终末产物、保留完成证据、排除中间图及输入图 |
-| 异步图片任务 | [services/image_task_service.py](../services/image_task_service.py) `ImageTaskService:149` | 任务幂等、持久化、状态、所有者隔离、原账号续查和重启处理 |
+| 异步图片任务 | [services/image_task_service.py](../services/image_task_service.py) `ImageTaskService:173` | 任务幂等、持久化、状态、所有者隔离、原账号续查和重启处理 |
 | 自动恢复策略 | [services/image_recovery_policy.py](../services/image_recovery_policy.py) | 可恢复原因白名单、次数、截止时间、退避和恢复计划校验 |
-| 图片额度 | [services/image_quota.py](../services/image_quota.py) | 上游明确限额证据解析，和账号池的冷却/验证状态联动 |
+| 图片额度 | [services/image_quota.py](../services/image_quota.py)、[services/image_quota_ledger.py](../services/image_quota_ledger.py) | 明确限额证据、冷却/验证、周期预算与幂等预占结算 |
+| 生成提交门禁 | [services/image_submission.py](../services/image_submission.py) | 实际生成发送前复核当前请求资格；提交可能发生后禁止换号重放 |
+| 工具生命周期诊断 | [services/protocol/tool_lifecycle_diagnostics.py](../services/protocol/tool_lifecycle_diagnostics.py) | 输出结构化未完成原因；诊断字段不放宽终态交付证据 |
+| JSON 快照 | [services/storage/json_snapshot.py](../services/storage/json_snapshot.py) | 有界记录缓存、原子替换和同步落盘；减少重复编码及锁竞争 |
 | 图片与存储 | [services/image_service.py](../services/image_service.py)、[services/image_storage_service.py](../services/image_storage_service.py)、[services/image_tags_service.py](../services/image_tags_service.py) | 图片文件、缩略图、WebDAV、索引、标签、压缩和删除 |
 | 上游图像空间 | [services/image_space_service.py](../services/image_space_service.py)、[api/image_space.py](../api/image_space.py) | 先扫描预览，再按确认快照清理；处理账号占用和定期清理 |
 | 可编辑文件任务 | [services/editable_file_task_service.py](../services/editable_file_task_service.py) `EditableFileTaskService:86` | PPT/PSD 异步生成、状态文件、下载路径和重启中断标记 |
@@ -152,21 +155,22 @@ flowchart TD
 
 语音流程为：构造消息并上传参考图（如有）→ `/realtime/wm?dcid=0` 握手 → ICE/DTLS/SCTP 就绪 → 静音音轨与 `track_state=muted` → 数据通道发送一次 `relay_message` → 跟踪生成与交付 → 关闭连接。实现不读取本机麦克风；当前 `stream_voice_image` 遇到其代理配置检查选出的代理会报 `proxy_not_supported`，不能把 HTTP 代理视为 WebRTC 媒体代理。
 
-分流入口是 `OpenAIBackendAPI._stream_picture_conversation:2963`。两个 transport 不互相作为失败后的重新生成兜底。语音断线续查必须满足已发送、收到对应消息确认、会话身份一致等条件，见 `stream_voice_image:528`。
+分流入口是 `OpenAIBackendAPI._stream_picture_conversation:3041`。两个 transport 不互相作为失败后的重新生成兜底。语音断线续查必须满足已发送、收到对应消息确认、会话身份一致等条件，见 `stream_voice_image:515`。
 
 ### 4.3 账号选择、并发和结果结算
 
-- 图片工作池由 `ImageWorkPool` 限制进程内执行线程，默认 40。它与 Web/管理接口线程、账号并发槽是不同层次。
-- `AccountService._acquire_next_candidate_token:1097` 筛选状态、来源、套餐和并发槽，并按候选顺序轮转。没有候选会失败；有候选但槽位占满会等待。
-- `get_available_access_token:1192` 做远程验证，单次调用最多尝试 20 次，处理令牌轮换并在失败时释放已占槽位。
-- 每账号并发取 `config.image_account_concurrency`，代码默认 3；受限账号的业务验证还有更严格的槽位约束。不要把某次部署值写成通用默认值。
-- 单张图片由 `_generate_single_image_impl` 执行，多张请求由 `stream_image_outputs_with_pool:2155` 聚合；并行开关不保证 `n` 张一定全部成功，部分成功可能返回已有成功图片并记录失败。
-- 后端会话关闭后再释放账号槽，避免旧连接仍活动时同账号新任务已经开始。修改异常/取消路径时需验证 `close` 和槽位释放。
-- `image_quota.py` 识别明确的限额证据。刷新信息或健康检查成功，不等于业务限额已恢复；账号池还有等待、验证及验证结果状态。
+- 图片工作池限制进程内执行线程，默认 40；账号并发槽单独受配置控制，代码默认每账号 3。这些是代码默认值，不代表某个站点的运行配置。
+- `AccountService` 在状态、来源、套餐、额度及空闲槽筛选后选择最小生图优先级，同级公平轮转；高优先级账号全部忙碌时允许其他账号接手。默认 ProLite 为 0、Edu 为 1、其他为 2；管理员可设置 0–1000000 或恢复自动。资料刷新、来源导入与令牌轮换保留人工优先级。
+- 远程预检使用共享的剩余时间预算；缓存正常资料、合并每账号刷新，并为备选账号保留时间。获取全局锁、刷新锁及资料网络请求也消耗预检预算；远程返回后在锁内复核账号、冷却和最新优先级。
+- `ImageQuotaLedger` 在 `data/image_quota.sqlite3` 持久化周期预算、预占、已提交、待确认及幂等结算。源请求与原会话恢复共享生成标识，读取恢复不重复扣减；未确认的历史消耗不能直接退款或清空。
+- ProLite 使用 1000 张本地周期额度；已知旧扣减继续保留。正数上游 120 张快照不截断本地额度，明确零额度、真实冷却和禁用状态仍阻断调度。上限、已用未知、预占、待确认与实际可用是不同字段。
+- 普通生成节流、图片额度不足和原会话读取 429 分开处理。冷却到期只允许受控业务验证；迟到成功不能清除较新的限流证据。后台恢复按 Retry-After 退避，并保留既有截止时间。
+- `guard_image_submission` 在实际网络发送前复核一次提交资格；一旦取得许可即视为提交可能发生，不能依据后续网络异常换号重放。仅明确尚未提交时允许重选。
+- 异常、取消或结束均需关闭会话并释放账号槽及未提交预占；已提交且结果未知的消耗继续保持待确认。账号与任务 JSON 通过原子快照保存，额度账本由单进程持锁管理。
 
 ### 4.4 最终图片交付与恢复
 
-交付核心为 `services/protocol/conversation.py#_deliver_conversation_final:928`。`FinalImageTracker`、`ImageDeliveryEvidence` 与 `select_terminal_image_delivery` 各自负责流观测、交付证据及终末产物选择。
+交付核心为 `services/protocol/conversation.py#_deliver_conversation_final:940`。`FinalImageTracker`、`ImageDeliveryEvidence` 与 `select_terminal_image_delivery` 各自负责流观测、交付证据及终末产物选择。
 
 必须保留的行为约束：
 
@@ -176,8 +180,9 @@ flowchart TD
 4. SSE 结束、握手 201、HTTP 200、模型列表可读，都不能单独证明图片已完成交付。
 5. 生成已经尝试提交后，恢复仅读取原会话和下载原结果；不能重放生成 POST。
 6. 下载及内容验证是成功链路的一部分。已确认完成但下载失败，与上游尚未完成应保留不同原因。
+7. 明确的图片工具失败或内容政策拒绝为终态，停止原会话补查。缺少最终完成证据仍保持待确认；工具生命周期诊断不等于可以提前交付。
 
-普通会话的自动恢复还依赖 `ImageTaskService._has_recovery_identity:264`：必须具备所有者、原账号引用、合法会话 ID、交付上下文和匹配的观测/完成证据。语音模式不走这一套普通会话自动恢复资格判定，其会话内断线恢复另有约束。
+普通会话的自动恢复还依赖 `ImageTaskService._has_recovery_identity:289`：必须具备所有者、原账号引用、合法会话 ID、交付上下文和匹配的观测/完成证据。语音模式不走这一套普通会话自动恢复资格判定，其会话内断线恢复另有约束。
 
 ### 4.5 异步图片任务
 
@@ -208,6 +213,14 @@ stateDiagram-v2
 - PPT/PSD 使用 `EditableFileTaskService` 的独立线程和任务文件，不复用图片工作队列的恢复计划。使用可用付费套餐账号，PSD 要求有输入图片；结果含 `primary_url`、`zip_url`、`conversation_id`。重启后未完成任务标为 `error`，不会自动续生成。
 - CPA 与 Sub2API 先保存来源连接，读取远端选项，再启动选中导入；查询导入进度与发起导入是不同请求。Sub2API 管理账号还涉及来源同步，不能把来源管理和本地令牌刷新当成同一操作。
 - 上游图像空间清理使用预览作业和明确执行确认 `confirm=true`。本地图片删除、上游图像空间清理、隐藏生成会话是三个不同操作，修改时必须说明作用对象。
+
+### 4.7 图片管理关闭后的交付与图像空间
+
+`image_management_enabled=false` 时，`ImageStorageService.save` 将 URL 交付放入独立的 `data/image_delivery/` 临时目录，使用随机 256 位文件名，不写图库索引、不上传 WebDAV，也不使用图库 CDN。普通 base64 响应不新增图片文件；异步任务及原会话恢复需要 URL 时使用同一临时交付入口。
+
+临时 URL 有效期为 3600 秒；过期访问返回 404 并删除文件，后续保存和每 30 分钟清理任务也清除过期文件。临时图片下载使用 `Cache-Control: no-store, max-age=0`，缩略图入口拒绝临时路径。图库扫描、统计及重新开启开关均不会导入临时交付目录。此开关保留已有图库、任务与业务日志。详见 [图片管理关闭契约](image-management-disabled.md)。
+
+图像空间扫描保留完整文件名，限制长度为 64 KiB；非字符串、超限和不完整分页按异常处理。删除仍先预览后确认：只有逐项结果完整、标识唯一且对应当前批次、错误仅为 409 冲突时，才容忍上游顶层失败并重查；其他错误停止当前账号，不能把不完整响应当成成功。
 
 <a id="contracts"></a>
 ## 5. 接口公共约定与关键契约
@@ -391,6 +404,8 @@ curl --fail-with-body "$DEV_API_BASE/api/image-tasks/dev-image-example-001/resum
 | SQL 后端 | `DatabaseStorageBackend` | 未给连接 URL 时退回 `data/accounts.db` SQLite；其他驱动需匹配依赖 |
 | Git 后端 | `GitStorageBackend`、`data/git_cache/` | 保存账号资料的远端必须按敏感数据管理，不是项目源码仓库 |
 | 图片任务 | `data/image_tasks.json` | 所有者、状态、原会话恢复上下文和计划 |
+| 图片额度账本 | `data/image_quota.sqlite3` 及 WAL/SHM/锁文件 | 周期额度与消费租约；单进程写入，升级保留既有扣减和待确认 |
+| 临时图片交付 | `data/image_delivery/` | 关闭图库后的限时 URL 文件，不进入图库索引 |
 | 文件任务/结果 | `data/editable_file_tasks.json`、`data/files/` | PPT/PSD 任务与导出结果 |
 | 图片/缩略图 | `data/images/`、`data/image_thumbnails/` | 图片存储服务也可使用 WebDAV |
 | 图片索引/标签 | `data/image_index.json`、`data/image_tags.json` | 展示、管理和远端存储索引 |
@@ -404,7 +419,7 @@ curl --fail-with-body "$DEV_API_BASE/api/image-tasks/dev-image-example-001/resum
 
 `api/app.py#lifespan:27` 启动账号 watcher、本地图片清理、上游图像空间调度、Sub2API 来源同步、备份调度和图片自动恢复；退出时设置停止信号并调用对应停止逻辑。
 
-账号槽、任务领取锁、缓存和多个作业列表是进程内对象。本地 JSON 存储也不能被视为跨进程任务队列。默认按单后端进程理解；增加 Uvicorn worker 或让多实例共享同一目录前，必须先设计分布式锁、任务归属、调度去重及数据并发写入。
+账号槽、任务领取锁、缓存和多个作业列表是进程内对象。本地 JSON 存储也不能被视为跨进程任务队列。额度账本持有单进程写入锁；不能让维护脚本或第二个服务进程重新初始化活跃租约。默认按单后端进程理解；增加 Uvicorn worker 或让多实例共享同一目录前，必须先设计分布式锁、任务归属、调度去重及数据并发写入。
 
 导入应用模块可能初始化配置、数据服务和任务文件；启动应用还会执行后台调度。离线验证应使用独立的空数据目录对应的隔离源码副本，不能在生产目录直接导入测试并假定绝无副作用。
 
@@ -501,7 +516,9 @@ uv run python -m unittest discover -s tests -p 'test_image_transport_entrypoints
 | 普通会话或新型号 | `test_webimage_conversation_transport.py`、`test_webimage_26.py`、`test_web_image_protocol.py` |
 | 终态和文件交付 | `test_terminal_image_delivery.py`、`test_terminal_image_integration.py`、`test_final_image_download_recovery.py`、`test_production_delivery_regressions.py` |
 | 流读取和恢复 | `test_image_stream_recovery.py`、`test_image_stream_liveness.py`、`test_final_snapshot_settle.py` |
-| 调度和额度 | `test_image_execution.py`、`test_image_backpressure.py`、`test_account_quota.py` |
+| 调度和额度 | `test_image_quota_ledger.py`、`test_image_quota_local_budget.py`、`test_image_account_policy.py`、`test_image_preflight_budget.py`、`test_account_storage_atomic.py` |
+| 限流与后台恢复 | `test_background_readback_backoff.py`、`test_readback_throttle_fix.py`、`test_image_submission_gate.py` |
+| 图库关闭与临时交付 | `test_image_management_disabled.py`；使用合成图片、空数据和断网隔离验证 |
 | 导入和账号信息 | `test_web_session_import.py`、`test_sub2api_compat.py`、`test_account_info_sequence.py` |
 | 上游图片清理 | `test_image_space.py`、`test_image_space_conflict.py`、`test_image_space_parallel.py` |
 | 前端状态/组件 | `frontend/package.json` 的 `npm run test`，再按影响执行构建和浏览器路径检查 |
@@ -537,7 +554,7 @@ python3 -m json.tool /tmp/chatgpt2api-openapi-dev.json > /dev/null
 <a id="boundaries"></a>
 ## 11. 当前边界与专项参考
 
-- 本文基于主项目当前源码；相邻测试项目不是自动同步目标，其实现和运行配置需要单独核对。
+- 本文基于测试站最新源码发布副本；GitHub 提交、服务器源码目录与实际运行容器需要分别核对。当前源码包含图片管理关闭与图像空间修复，不能据此认定它们已部署。
 - 自动接口文档列出结构，但业务描述和响应模型覆盖不完整；最终以适配层和回归样本验证契约。
 - 任务队列、后台调度和部分状态为进程内实现，重启和多实例行为有边界。
 - 公开 Dockerfile 从锁定依赖构建后端；前端静态资源需要单独构建。网络和平台依赖仍需在目标环境验证。
@@ -631,41 +648,41 @@ python3 -m json.tool /tmp/chatgpt2api-openapi-dev.json > /dev/null
 
 | 方法 | 路径 | 权限 | 输入 | 功能 | 实现 |
 | --- | --- | --- | --- | --- | --- |
-| `GET` | `/api/auth/users` | 管理员 | — | 列出普通用户密钥元数据 | [`list_user_keys:222`](../api/accounts.py) |
-| `POST` | `/api/auth/users` | 管理员 | body: UserKeyCreateRequest | 创建普通用户密钥，原始值仅本次返回 | [`create_user_key:227`](../api/accounts.py) |
-| `POST` | `/api/auth/users/{key_id}` | 管理员 | key_id: str；body: UserKeyUpdateRequest | 修改名称、启用状态或替换密钥 | [`update_user_key:236`](../api/accounts.py) |
-| `DELETE` | `/api/auth/users/{key_id}` | 管理员 | key_id: str | 删除普通用户密钥 | [`delete_user_key:262`](../api/accounts.py) |
-| `GET` | `/api/accounts` | 管理员 | — | 列出账号池 | [`get_accounts:269`](../api/accounts.py) |
-| `POST` | `/api/accounts` | 管理员 | body: AccountCreateRequest | 导入账号并刷新资料 | [`create_accounts:274`](../api/accounts.py) |
-| `DELETE` | `/api/accounts` | 管理员 | body: AccountDeleteRequest | 删除选中账号 | [`delete_accounts:304`](../api/accounts.py) |
-| `POST` | `/api/accounts/refresh` | 管理员 | body: AccountRefreshRequest | 启动账号刷新，返回 progress_id | [`refresh_accounts:312`](../api/accounts.py) |
-| `GET` | `/api/accounts/refresh/progress/{progress_id}` | 管理员 | progress_id: str | 查询刷新进度 | [`get_refresh_progress:333`](../api/accounts.py) |
-| `POST` | `/api/accounts/re-login` | 管理员 | body: AccountRefreshRequest | 启动密码重新登录 | [`re_login_accounts:341`](../api/accounts.py) |
-| `GET` | `/api/accounts/re-login/progress/{progress_id}` | 管理员 | progress_id: str | 查询重新登录进度 | [`get_relogin_progress:361`](../api/accounts.py) |
-| `POST` | `/api/accounts/export` | 管理员 | body: AccountExportRequest | 导出选中账号 JSON 或 ZIP | [`export_accounts:369`](../api/accounts.py) |
-| `POST` | `/api/accounts/update` | 管理员 | body: AccountUpdateRequest | 修改账号属性 | [`update_account:396`](../api/accounts.py) |
-| `POST` | `/api/accounts/oauth/start` | 管理员 | body: OAuthLoginStartRequest | 创建 OAuth 登录会话 | [`start_oauth_login:410`](../api/accounts.py) |
-| `POST` | `/api/accounts/oauth/finish` | 管理员 | body: OAuthLoginFinishRequest | 处理 OAuth 回调并导入 | [`finish_oauth_login:422`](../api/accounts.py) |
-| `GET` | `/api/accounts/firefly` | 管理员 | — | 列出 Firefly 账号、统计及型号 | [`list_firefly_accounts:459`](../api/accounts.py) |
-| `POST` | `/api/accounts/firefly/import` | 管理员 | body: FireflyImportRequest | 导入 Firefly 账号 | [`import_firefly_accounts:469`](../api/accounts.py) |
-| `POST` | `/api/accounts/firefly/update` | 管理员 | body: FireflyUpdateRequest | 更新 Firefly 账号 | [`update_firefly_account:484`](../api/accounts.py) |
-| `GET` | `/api/cpa/pools` | 管理员 | — | 列出 CPA 连接 | [`list_cpa_pools:519`](../api/accounts.py) |
-| `POST` | `/api/cpa/pools` | 管理员 | body: CPAPoolCreateRequest | 创建 CPA 连接 | [`create_cpa_pool:524`](../api/accounts.py) |
-| `POST` | `/api/cpa/pools/{pool_id}` | 管理员 | pool_id: str；body: CPAPoolUpdateRequest | 更新 CPA 连接 | [`update_cpa_pool:534`](../api/accounts.py) |
-| `DELETE` | `/api/cpa/pools/{pool_id}` | 管理员 | pool_id: str | 删除 CPA 连接 | [`delete_cpa_pool:542`](../api/accounts.py) |
-| `GET` | `/api/cpa/pools/{pool_id}/files` | 管理员 | pool_id: str | 读取远端可导入文件 | [`cpa_pool_files:549`](../api/accounts.py) |
-| `POST` | `/api/cpa/pools/{pool_id}/import` | 管理员 | pool_id: str；body: CPAImportRequest | 启动选中文件导入 | [`cpa_pool_import:557`](../api/accounts.py) |
-| `GET` | `/api/cpa/pools/{pool_id}/import` | 管理员 | pool_id: str | 读取导入状态 | [`cpa_pool_import_progress:569`](../api/accounts.py) |
-| `GET` | `/api/sub2api/servers` | 管理员 | — | 列出 Sub2API 连接 | [`list_sub2api_servers:577`](../api/accounts.py) |
-| `POST` | `/api/sub2api/servers` | 管理员 | body: Sub2APIServerCreateRequest | 创建 Sub2API 连接 | [`create_sub2api_server:582`](../api/accounts.py) |
-| `POST` | `/api/sub2api/servers/{server_id}` | 管理员 | server_id: str；body: Sub2APIServerUpdateRequest | 修改 Sub2API 连接 | [`update_sub2api_server:597`](../api/accounts.py) |
-| `DELETE` | `/api/sub2api/servers/{server_id}` | 管理员 | server_id: str | 删除 Sub2API 连接 | [`delete_sub2api_server:608`](../api/accounts.py) |
-| `POST` | `/api/sub2api/servers/{server_id}/sync` | 管理员 | server_id: str | 同步该来源的已管理账号 | [`sync_sub2api_server:615`](../api/accounts.py) |
-| `POST` | `/api/sub2api/servers/{server_id}/login-2fa` | 管理员 | server_id: str；body: Sub2APILogin2FARequest | 完成远端登录二次验证 | [`complete_sub2api_login_2fa:626`](../api/accounts.py) |
-| `GET` | `/api/sub2api/servers/{server_id}/groups` | 管理员 | server_id: str | 读取远端分组 | [`sub2api_server_groups:641`](../api/accounts.py) |
-| `GET` | `/api/sub2api/servers/{server_id}/accounts` | 管理员 | server_id: str | 读取远端账号 | [`sub2api_server_accounts:653`](../api/accounts.py) |
-| `POST` | `/api/sub2api/servers/{server_id}/import` | 管理员 | server_id: str；body: Sub2APIImportRequest | 启动选中账号导入 | [`sub2api_server_import:665`](../api/accounts.py) |
-| `GET` | `/api/sub2api/servers/{server_id}/import` | 管理员 | server_id: str | 查询导入进度 | [`sub2api_server_import_progress:684`](../api/accounts.py) |
+| `GET` | `/api/auth/users` | 管理员 | — | 列出普通用户密钥元数据 | [`list_user_keys:231`](../api/accounts.py) |
+| `POST` | `/api/auth/users` | 管理员 | body: UserKeyCreateRequest | 创建普通用户密钥，原始值仅本次返回 | [`create_user_key:236`](../api/accounts.py) |
+| `POST` | `/api/auth/users/{key_id}` | 管理员 | key_id: str；body: UserKeyUpdateRequest | 修改名称、启用状态或替换密钥 | [`update_user_key:245`](../api/accounts.py) |
+| `DELETE` | `/api/auth/users/{key_id}` | 管理员 | key_id: str | 删除普通用户密钥 | [`delete_user_key:271`](../api/accounts.py) |
+| `GET` | `/api/accounts` | 管理员 | — | 列出账号池 | [`get_accounts:278`](../api/accounts.py) |
+| `POST` | `/api/accounts` | 管理员 | body: AccountCreateRequest | 导入账号并刷新资料 | [`create_accounts:283`](../api/accounts.py) |
+| `DELETE` | `/api/accounts` | 管理员 | body: AccountDeleteRequest | 删除选中账号 | [`delete_accounts:313`](../api/accounts.py) |
+| `POST` | `/api/accounts/refresh` | 管理员 | body: AccountRefreshRequest | 启动账号刷新，返回 progress_id | [`refresh_accounts:321`](../api/accounts.py) |
+| `GET` | `/api/accounts/refresh/progress/{progress_id}` | 管理员 | progress_id: str | 查询刷新进度 | [`get_refresh_progress:342`](../api/accounts.py) |
+| `POST` | `/api/accounts/re-login` | 管理员 | body: AccountRefreshRequest | 启动密码重新登录 | [`re_login_accounts:350`](../api/accounts.py) |
+| `GET` | `/api/accounts/re-login/progress/{progress_id}` | 管理员 | progress_id: str | 查询重新登录进度 | [`get_relogin_progress:370`](../api/accounts.py) |
+| `POST` | `/api/accounts/export` | 管理员 | body: AccountExportRequest | 导出选中账号 JSON 或 ZIP | [`export_accounts:378`](../api/accounts.py) |
+| `POST` | `/api/accounts/update` | 管理员 | body: AccountUpdateRequest | 修改账号属性 | [`update_account:405`](../api/accounts.py) |
+| `POST` | `/api/accounts/oauth/start` | 管理员 | body: OAuthLoginStartRequest | 创建 OAuth 登录会话 | [`start_oauth_login:422`](../api/accounts.py) |
+| `POST` | `/api/accounts/oauth/finish` | 管理员 | body: OAuthLoginFinishRequest | 处理 OAuth 回调并导入 | [`finish_oauth_login:434`](../api/accounts.py) |
+| `GET` | `/api/accounts/firefly` | 管理员 | — | 列出 Firefly 账号、统计及型号 | [`list_firefly_accounts:471`](../api/accounts.py) |
+| `POST` | `/api/accounts/firefly/import` | 管理员 | body: FireflyImportRequest | 导入 Firefly 账号 | [`import_firefly_accounts:481`](../api/accounts.py) |
+| `POST` | `/api/accounts/firefly/update` | 管理员 | body: FireflyUpdateRequest | 更新 Firefly 账号 | [`update_firefly_account:496`](../api/accounts.py) |
+| `GET` | `/api/cpa/pools` | 管理员 | — | 列出 CPA 连接 | [`list_cpa_pools:531`](../api/accounts.py) |
+| `POST` | `/api/cpa/pools` | 管理员 | body: CPAPoolCreateRequest | 创建 CPA 连接 | [`create_cpa_pool:536`](../api/accounts.py) |
+| `POST` | `/api/cpa/pools/{pool_id}` | 管理员 | pool_id: str；body: CPAPoolUpdateRequest | 更新 CPA 连接 | [`update_cpa_pool:546`](../api/accounts.py) |
+| `DELETE` | `/api/cpa/pools/{pool_id}` | 管理员 | pool_id: str | 删除 CPA 连接 | [`delete_cpa_pool:554`](../api/accounts.py) |
+| `GET` | `/api/cpa/pools/{pool_id}/files` | 管理员 | pool_id: str | 读取远端可导入文件 | [`cpa_pool_files:561`](../api/accounts.py) |
+| `POST` | `/api/cpa/pools/{pool_id}/import` | 管理员 | pool_id: str；body: CPAImportRequest | 启动选中文件导入 | [`cpa_pool_import:569`](../api/accounts.py) |
+| `GET` | `/api/cpa/pools/{pool_id}/import` | 管理员 | pool_id: str | 读取导入状态 | [`cpa_pool_import_progress:581`](../api/accounts.py) |
+| `GET` | `/api/sub2api/servers` | 管理员 | — | 列出 Sub2API 连接 | [`list_sub2api_servers:589`](../api/accounts.py) |
+| `POST` | `/api/sub2api/servers` | 管理员 | body: Sub2APIServerCreateRequest | 创建 Sub2API 连接 | [`create_sub2api_server:594`](../api/accounts.py) |
+| `POST` | `/api/sub2api/servers/{server_id}` | 管理员 | server_id: str；body: Sub2APIServerUpdateRequest | 修改 Sub2API 连接 | [`update_sub2api_server:609`](../api/accounts.py) |
+| `DELETE` | `/api/sub2api/servers/{server_id}` | 管理员 | server_id: str | 删除 Sub2API 连接 | [`delete_sub2api_server:620`](../api/accounts.py) |
+| `POST` | `/api/sub2api/servers/{server_id}/sync` | 管理员 | server_id: str | 同步该来源的已管理账号 | [`sync_sub2api_server:627`](../api/accounts.py) |
+| `POST` | `/api/sub2api/servers/{server_id}/login-2fa` | 管理员 | server_id: str；body: Sub2APILogin2FARequest | 完成远端登录二次验证 | [`complete_sub2api_login_2fa:638`](../api/accounts.py) |
+| `GET` | `/api/sub2api/servers/{server_id}/groups` | 管理员 | server_id: str | 读取远端分组 | [`sub2api_server_groups:653`](../api/accounts.py) |
+| `GET` | `/api/sub2api/servers/{server_id}/accounts` | 管理员 | server_id: str | 读取远端账号 | [`sub2api_server_accounts:665`](../api/accounts.py) |
+| `POST` | `/api/sub2api/servers/{server_id}/import` | 管理员 | server_id: str；body: Sub2APIImportRequest | 启动选中账号导入 | [`sub2api_server_import:677`](../api/accounts.py) |
+| `GET` | `/api/sub2api/servers/{server_id}/import` | 管理员 | server_id: str | 查询导入进度 | [`sub2api_server_import_progress:696`](../api/accounts.py) |
 
 
 ### 13.4 账号批量操作
@@ -757,25 +774,25 @@ python3 -m json.tool /tmp/chatgpt2api-openapi-dev.json > /dev/null
 
 | 请求模型 | 字段及源码声明 |
 | --- | --- |
-| [`UserKeyCreateRequest:44`](../api/accounts.py) | `name: str = ''` |
+| [`UserKeyCreateRequest:44`](../api/accounts.py) | `name: str = ""` |
 | [`UserKeyUpdateRequest:48`](../api/accounts.py) | `name: str \| None = None`<br>`enabled: bool \| None = None`<br>`key: str \| None = None` |
 | [`AccountCreateRequest:54`](../api/accounts.py) | `tokens: list[str] = Field(default_factory=list)`<br>`accounts: list[dict[str, Any]] = Field(default_factory=list)` |
 | [`AccountDeleteRequest:59`](../api/accounts.py) | `tokens: list[str] = Field(default_factory=list)` |
 | [`AccountRefreshRequest:63`](../api/accounts.py) | `access_tokens: list[str] = Field(default_factory=list)` |
-| [`AccountExportRequest:67`](../api/accounts.py) | `access_tokens: list[str] = Field(default_factory=list)`<br>`format: Literal['json', 'zip'] = 'json'` |
-| [`AccountUpdateRequest:72`](../api/accounts.py) | `access_token: str = ''`<br>`type: str \| None = None`<br>`status: str \| None = None`<br>`quota: int \| None = None`<br>`proxy: str \| None = None` |
-| [`CPAPoolCreateRequest:80`](../api/accounts.py) | `name: str = ''`<br>`base_url: str = ''`<br>`secret_key: str = ''` |
-| [`CPAPoolUpdateRequest:86`](../api/accounts.py) | `name: str \| None = None`<br>`base_url: str \| None = None`<br>`secret_key: str \| None = None` |
-| [`CPAImportRequest:92`](../api/accounts.py) | `names: list[str] = Field(default_factory=list)` |
-| [`Sub2APIServerCreateRequest:96`](../api/accounts.py) | `name: str = ''`<br>`base_url: str = ''`<br>`email: str = ''`<br>`password: str = ''`<br>`api_key: str = ''`<br>`group_id: str = ''`<br>`totp_secret: str = Field(default='', max_length=2048, repr=False)`<br>`auto_sync_enabled: bool = False`<br>`sync_interval_minutes: int = Field(default=5, ge=1, le=1440)` |
-| [`Sub2APIServerUpdateRequest:108`](../api/accounts.py) | `name: str \| None = None`<br>`base_url: str \| None = None`<br>`email: str \| None = None`<br>`password: str \| None = None`<br>`api_key: str \| None = None`<br>`group_id: str \| None = None`<br>`totp_secret: str \| None = Field(default=None, max_length=2048, repr=False)`<br>`clear_totp_secret: bool = False`<br>`auto_sync_enabled: bool \| None = None`<br>`sync_interval_minutes: int \| None = Field(default=None, ge=1, le=1440)` |
-| [`Sub2APIImportRequest:121`](../api/accounts.py) | `account_ids: list[str] = Field(default_factory=list, max_length=1000)`<br>`step_up_code: str = Field(default='', max_length=6)` |
-| [`Sub2APILogin2FARequest:126`](../api/accounts.py) | `totp_code: str = Field(min_length=6, max_length=6, pattern='^\\d{6}$')` |
-| [`FireflyAccountItem:130`](../api/accounts.py) | `access_token: str = ''`<br>`device_token: str = ''`<br>`device_id: str = ''`<br>`session_cookies: str = ''`<br>`arp_session_id: str = ''`<br>`client_id: str = ''`<br>`email: str = ''`<br>`proxy: str = ''`<br>`quota: int \| None = None` |
-| [`FireflyImportRequest:146`](../api/accounts.py) | `accounts: list[FireflyAccountItem] = Field(default_factory=list, max_length=200)` |
-| [`FireflyUpdateRequest:150`](../api/accounts.py) | `access_token: str = ''`<br>`arp_session_id: str \| None = None`<br>`device_token: str \| None = None`<br>`session_cookies: str \| None = None`<br>`device_id: str \| None = None`<br>`client_id: str \| None = None`<br>`proxy: str \| None = None`<br>`status: str \| None = None`<br>`quota: int \| None = None` |
-| [`OAuthLoginStartRequest:163`](../api/accounts.py) | `email_hint: str = ''` |
-| [`OAuthLoginFinishRequest:168`](../api/accounts.py) | `session_id: str = ''`<br>`callback: str = ''` |
+| [`AccountExportRequest:67`](../api/accounts.py) | `access_tokens: list[str] = Field(default_factory=list)`<br>`format: Literal["json", "zip"] = "json"` |
+| [`AccountUpdateRequest:72`](../api/accounts.py) | `image_priority: StrictInt \| None = Field(default=None, ge=0, le=1000000)`<br>`image_priority_mode: Literal["auto", "manual"] \| None = None`<br>`access_token: str = ""`<br>`type: str \| None = None`<br>`status: str \| None = None`<br>`quota: int \| None = None`<br>`proxy: str \| None = None` |
+| [`CPAPoolCreateRequest:89`](../api/accounts.py) | `name: str = ""`<br>`base_url: str = ""`<br>`secret_key: str = ""` |
+| [`CPAPoolUpdateRequest:95`](../api/accounts.py) | `name: str \| None = None`<br>`base_url: str \| None = None`<br>`secret_key: str \| None = None` |
+| [`CPAImportRequest:101`](../api/accounts.py) | `names: list[str] = Field(default_factory=list)` |
+| [`Sub2APIServerCreateRequest:105`](../api/accounts.py) | `name: str = ""`<br>`base_url: str = ""`<br>`email: str = ""`<br>`password: str = ""`<br>`api_key: str = ""`<br>`group_id: str = ""`<br>`totp_secret: str = Field(default="", max_length=2048, repr=False)`<br>`auto_sync_enabled: bool = False`<br>`sync_interval_minutes: int = Field(default=5, ge=1, le=1440)` |
+| [`Sub2APIServerUpdateRequest:117`](../api/accounts.py) | `name: str \| None = None`<br>`base_url: str \| None = None`<br>`email: str \| None = None`<br>`password: str \| None = None`<br>`api_key: str \| None = None`<br>`group_id: str \| None = None`<br>`totp_secret: str \| None = Field(default=None, max_length=2048, repr=False)`<br>`clear_totp_secret: bool = False`<br>`auto_sync_enabled: bool \| None = None`<br>`sync_interval_minutes: int \| None = Field(default=None, ge=1, le=1440)` |
+| [`Sub2APIImportRequest:130`](../api/accounts.py) | `account_ids: list[str] = Field(default_factory=list, max_length=1000)`<br>`step_up_code: str = Field(default="", max_length=6)` |
+| [`Sub2APILogin2FARequest:135`](../api/accounts.py) | `totp_code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")` |
+| [`FireflyAccountItem:139`](../api/accounts.py) | `access_token: str = ""`<br>`device_token: str = ""`<br>`device_id: str = ""`<br>`session_cookies: str = ""`<br>`arp_session_id: str = ""`<br>`client_id: str = ""`<br>`email: str = ""`<br>`proxy: str = ""`<br>`quota: int \| None = None` |
+| [`FireflyImportRequest:155`](../api/accounts.py) | `accounts: list[FireflyAccountItem] = Field(default_factory=list, max_length=200)` |
+| [`FireflyUpdateRequest:159`](../api/accounts.py) | `access_token: str = ""`<br>`arp_session_id: str \| None = None`<br>`device_token: str \| None = None`<br>`session_cookies: str \| None = None`<br>`device_id: str \| None = None`<br>`client_id: str \| None = None`<br>`proxy: str \| None = None`<br>`status: str \| None = None`<br>`quota: int \| None = None` |
+| [`OAuthLoginStartRequest:172`](../api/accounts.py) | `email_hint: str = ""` |
+| [`OAuthLoginFinishRequest:177`](../api/accounts.py) | `session_id: str = ""`<br>`callback: str = ""` |
 
 ### api/system.py
 
@@ -819,5 +836,6 @@ python3 -m json.tool /tmp/chatgpt2api-openapi-dev.json > /dev/null
 
 | 日期（北京时间） | 模块/变更 | 同步章节 | 验证与边界 |
 | --- | --- | --- | --- |
+| 2026-12-07 | 将测试站最新源码同步到 GitHub main：账号优先级与额度账本、预检和 JSON 锁争用、限流恢复与终态交付、临时图片交付及图像空间修复；保留公开构建与文档脱敏 | 3、4.3–4.7、7、10、11、14、15；README | 191 项 Python 定向回归、77 项前端测试通过；207 个 Python 文件 AST、91 项接口、源码一致性、敏感信息、文档链接/命令与 Compose 检查通过。仅发布源码，未更新线上实例；未执行完整镜像重建或真实上游生图。 |
 | 2026-12-07 | 整理 GitHub 发布副本：同步当前应用与前端源码、统一开发文档及维护规范；公开构建配置和历史文档脱敏 | 9.3、11、15；README、AGENTS | 44 项 Python 定向回归通过；150 个 Python 文件 AST、91 项接口、敏感值比对、文档链接、示例命令及 Compose 语法检查通过。旧前端扩展脚本测试 4 通过、3 失败（DOM mock 缺少 hasAttribute、旧 session-import chunk 定位失效），未在本次上传中修复。真实上游生成与完整镜像重建未执行；推送状态以本次交付为准。 |
 | 2026-12-07 | 建立统一功能开发文档、README 入口与 AGENTS 同步要求；补充账号迁移不含普通用户密钥的边界 | 全文 | 91 个接口的方法/路径/权限与源码核对；路径转换器规范化后与运行 OpenAPI 一致；本地链接、源码符号、8 段 Bash 示例语法和文档格式检查通过。独立阅读审查覆盖 8 个开发问题。未执行真实生成、部署或完整业务回归。 |

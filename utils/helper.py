@@ -183,12 +183,17 @@ class UpstreamHTTPError(RuntimeError):
         context: str,
         status_code: int,
         body: Any,
-        retry_after: int | None = None,
+        retry_after: int | float | str | None = None,
     ) -> None:
         self.context = context
         self.status_code = status_code
         self.body = body
-        self.retry_after = retry_after
+        from services.image_quota import resolve_retry_after
+
+        observed_at = time.time()
+        deadline = resolve_retry_after(retry_after, now=observed_at)
+        self.retry_at = deadline
+        self.retry_after = max(0.0, deadline - observed_at) if deadline is not None else None
         if isinstance(body, (dict, list)):
             try:
                 body_str = json.dumps(body, ensure_ascii=False)
@@ -210,12 +215,7 @@ def ensure_ok(response: requests.Response, context: str) -> None:
     except Exception:
         pass
     retry_after_header = response.headers.get("Retry-After") if hasattr(response, "headers") else None
-    retry_after: int | None = None
-    if retry_after_header is not None:
-        ra_str = str(retry_after_header).strip()
-        if ra_str.isdigit():
-            retry_after = int(ra_str)
-    raise UpstreamHTTPError(context, response.status_code, body, retry_after=retry_after)
+    raise UpstreamHTTPError(context, response.status_code, body, retry_after=retry_after_header)
 
 
 def sse_json_stream(items) -> Iterator[str]:

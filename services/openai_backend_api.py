@@ -26,7 +26,7 @@ from services.browser_sentinel import (BrowserSentinelContext, account_web_sessi
                                        apply_web_session_cookies, browser_sentinel_enabled)
 from services.protocol.conversation_document import conversation_timestamp, iter_conversation_messages
 from services.config import config
-from services.image_quota import ImageQuotaExceeded, detect_document_limit, detect_task_limit, raise_image_quota
+from services.image_quota import ImageQuotaExceeded, detect_document_limit, detect_task_limit, raise_image_quota, image_readback_throttle_evidence_from_http
 from services.egress_timezone import EgressTimezone, egress_timezones
 from services.proxy_service import proxy_settings
 from utils.helper import UpstreamHTTPError, ensure_ok, iter_sse_payloads, new_uuid, resolve_image_transport, split_image_model
@@ -262,7 +262,12 @@ class OpenAIBackendAPI:
             if not hasattr(self, "account"):
                 return EgressTimezone().fields()
             profile = proxy_settings.get_profile(account=self.account)
-            current = egress_timezones.resolve(profile.proxy_url, self.fp.get("impersonate", "chrome110"))
+            deadline = getattr(self, "_profile_deadline", None)
+            options = {}
+            if deadline is not None:
+                self._profile_timeout()
+                options["request_deadline"] = deadline
+            current = egress_timezones.resolve(profile.proxy_url, self.fp.get("impersonate", "chrome110"), **options)
             self._egress_timezone = current
         return current.fields()
 
@@ -309,12 +314,29 @@ class OpenAIBackendAPI:
 
     def _raise_on_error(self, response: Any, path: str) -> None:
         if response.status_code == 401:
-            raise InvalidAccessTokenError(f"token invalidated ({path})")
-        raise RuntimeError(f"{path} failed: HTTP {response.status_code}")
+            error = InvalidAccessTokenError(f"token invalidated ({path})")
+        else:
+            error = RuntimeError(f"{path} failed: HTTP {response.status_code}")
+        # 诊断保留结构化HTTP状态，不要求日志解析异常正文或回显响应内容。
+        status = response.status_code
+        if type(status) is int and 100 <= status <= 599:
+            error.status_code = status
+        raise error
+
+    def _profile_timeout(self) -> float:
+        deadline = getattr(self, "_profile_deadline", None)
+        if deadline is None:
+            return 20.0
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            raise ValueError("invalid account profile deadline")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("account profile deadline exceeded")
+        return min(20.0, remaining)
 
     def _get_me(self) -> Dict[str, Any]:
         path = "/backend-api/me"
-        response = self.session.get(self.base_url + path, headers=self._headers(path), timeout=20)
+        response = self.session.get(self.base_url + path, headers=self._headers(path), timeout=self._profile_timeout())
         if response.status_code != 200:
             self._raise_on_error(response, path)
         return response.json()
@@ -331,7 +353,7 @@ class OpenAIBackendAPI:
                 "timezone": self._timezone_fields()["timezone"],
                 "timezone_offset_min": self._timezone_fields()["timezone_offset_min"],
             },
-            timeout=20,
+            timeout=self._profile_timeout(),
         )
         if response.status_code != 200:
             self._raise_on_error(response, path)
@@ -340,21 +362,63 @@ class OpenAIBackendAPI:
     def _get_default_account(self) -> Dict[str, Any]:
         path = "/backend-api/accounts/check/v4-2023-04-27"
         response = self.session.get(self.base_url + path + "?timezone_offset_min=" + str(self._timezone_fields()["timezone_offset_min"]), headers=self._headers(path),
-                                    timeout=20)
+                                    timeout=self._profile_timeout())
         if response.status_code != 200:
             self._raise_on_error(response, path)
         payload = response.json()
-        default_account = ((payload.get("accounts") or {}).get("default") or {}).get("account") or {}
-        logger.debug({
-            "event": "backend_user_info_account_payload",
-            "plan_type": default_account.get("plan_type"),
-            "account_user_role": default_account.get("account_user_role"),
-            "account_id": default_account.get("account_id"),
-            "is_deactivated": default_account.get("is_deactivated"),
-            "has_active_subscription": (payload.get("accounts") or {}).get("default", {}).get("entitlement", {}).get("has_active_subscription"),
-            "subscription_plan": (payload.get("accounts") or {}).get("default", {}).get("entitlement", {}).get("subscription_plan"),
-        })
-        return default_account
+        accounts = payload.get("accounts") if isinstance(payload, dict) else None
+        if not isinstance(accounts, dict):
+            raise RuntimeError("invalid account workspace response")
+        target = self.session.headers.get("ChatGPT-Account-Id")
+        if not target:
+            claims = account_service._decode_jwt_payload(getattr(self, "access_token", ""))
+            auth = claims.get("https://api.openai.com/auth")
+            target = auth.get("chatgpt_account_id") if isinstance(auth, dict) else None
+        if target:
+            if not isinstance(target, str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", target):
+                raise RuntimeError("invalid current account workspace identifier")
+            target = target.casefold()
+            matches = []
+            for key, entry in accounts.items():
+                record = entry.get("account") if isinstance(entry, dict) else None
+                if not isinstance(record, dict):
+                    continue
+                identifier = record.get("account_id")
+                key_matches = isinstance(key, str) and key.casefold() == target
+                id_matches = isinstance(identifier, str) and identifier.casefold() == target
+                if key_matches and identifier and not id_matches:
+                    raise RuntimeError("account workspace identity mismatch")
+                if id_matches or key_matches:
+                    matches.append(record)
+            # default可能是同一用户的个人Free工作区；只认当前凭据在认证响应中的精确身份。
+            if not matches or any(not isinstance(record.get("plan_type"), str) for record in matches):
+                raise RuntimeError("current account workspace is missing or ambiguous")
+            plans = {record["plan_type"] for record in matches}
+            if len(plans) != 1:
+                raise RuntimeError("current account workspace is missing or ambiguous")
+            selected = matches[0]
+        else:
+            entry = accounts.get("default")
+            selected = entry.get("account") if isinstance(entry, dict) else None
+        plan = selected.get("plan_type") if isinstance(selected, dict) else None
+        if not isinstance(plan, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", plan):
+            raise RuntimeError("current account plan type is unavailable")
+        logger.debug({"event": "backend_user_info_account_payload", "plan_type": plan,
+                      "account_user_role": selected.get("account_user_role"),
+                      "is_deactivated": selected.get("is_deactivated"),
+                      "workspace_matched": bool(target)})
+        return dict(selected)
+
+    def get_image_quota(self) -> Dict[str, Any]:
+        """恢复到期时只读取额度元数据，不重复获取身份与套餐资料。"""
+        payload = self._get_conversation_init()
+        rows = payload.get("limits_progress")
+        if not isinstance(rows, list):
+            raise RuntimeError("invalid image quota response")
+        feature = next((r for r in rows if isinstance(r, dict) and r.get("feature_name") == "image_gen"), None)
+        if feature is None or type(feature.get("remaining")) is not int or feature["remaining"] < 0:
+            raise RuntimeError("missing image quota evidence")
+        return {"limits_progress": rows, "quota": feature["remaining"], "restore_at": feature.get("reset_after")}
 
     def get_user_info(self) -> Dict[str, Any]:
         """获取当前 token 的账号信息。"""
@@ -366,7 +430,9 @@ class OpenAIBackendAPI:
         init_payload = self._get_conversation_init()
         default_account = self._get_default_account()
 
-        plan_type = str(default_account.get("plan_type") or "free")
+        plan_type = default_account.get("plan_type")
+        if not isinstance(plan_type, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", plan_type):
+            raise RuntimeError("current account plan type is unavailable")
 
         limits_progress = init_payload.get("limits_progress")
         limits_progress = limits_progress if isinstance(limits_progress, list) else []
@@ -885,6 +951,8 @@ class OpenAIBackendAPI:
             },
         })
         try:
+            from services.image_submission import guard_image_submission
+            guard_image_submission(self)
             with urllib.request.urlopen(request, timeout=1200) as raw:
                 yield from self._iter_codex_response_events(raw)
         except urllib.error.HTTPError as error:
@@ -1181,6 +1249,8 @@ class OpenAIBackendAPI:
     def _post_image_conversation(self, payload: Dict[str, Any], requirements: ChatRequirements,
                                  conduit_token: str, timeout_secs: float) -> requests.Response:
         """发起一次网页图片对话请求。"""
+        from services.image_submission import guard_image_submission
+        guard_image_submission(self)
         path = "/backend-api/f/conversation"
         headers = self._image_headers(
             path,
@@ -1247,7 +1317,15 @@ class OpenAIBackendAPI:
             if response.status_code == 404 and index == 0:
                 response.close()
                 continue
-            ensure_ok(response, path)
+            try:
+                ensure_ok(response, path)
+            except UpstreamHTTPError as exc:
+                response.close()
+                if getattr(self, "_image_quota_checks", False) is True:
+                    evidence = image_readback_throttle_evidence_from_http(exc)
+                    if evidence is not None:
+                        raise_image_quota(self, evidence)
+                raise
             return self._inspect_image_quota_document(response.json(), conversation_id)
         raise RuntimeError("conversation lookup failed")
 
@@ -3023,8 +3101,21 @@ class OpenAIBackendAPI:
         if not self.pow_script_sources:
             self.pow_script_sources = [DEFAULT_POW_SCRIPT]
 
+    def _chat_requirements_timeout(self) -> float:
+        """新消息续答的握手共用原期限；普通首次请求保持既有30秒网络预算。"""
+        if getattr(self, "_webimage_auto_choice_attempted", False) is not True:
+            return 30.0
+        deadline = getattr(self, "_image_delivery_deadline", None)
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            raise ValueError("invalid image continuation deadline")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Timeout("image continuation requirements deadline exceeded", code=28)
+        return min(30.0, remaining)
+
     def _get_chat_requirements(self) -> ChatRequirements:
         """获取当前模式对话所需的 sentinel token（prepare + finalize 两步流程）。"""
+        self._chat_requirements_timeout()
         if getattr(self, "_native_image_sentinel", False):
             try:
                 with BrowserSentinelContext(html=self._sentinel_html, user_agent=self.user_agent,
@@ -3047,7 +3138,7 @@ class OpenAIBackendAPI:
             self.base_url + prepare_path,
             headers=self._headers(prepare_path, {"Content-Type": "application/json"}),
             json={"p": p_token},
-            timeout=30,
+            timeout=self._chat_requirements_timeout(),
         )
         ensure_ok(response, "chat_requirements_prepare")
         prepare_data = response.json()
@@ -3092,7 +3183,7 @@ class OpenAIBackendAPI:
                 "proofofwork": proof_token,
                 "turnstile": turnstile_token,
             },
-            timeout=30,
+            timeout=self._chat_requirements_timeout(),
         )
         ensure_ok(response, "chat_requirements_finalize")
         data = response.json()

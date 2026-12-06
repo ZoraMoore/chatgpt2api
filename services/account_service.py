@@ -2,27 +2,64 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
+import math
 import re
 import secrets
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from functools import wraps
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Condition, Lock, Thread
+from threading import Condition, Lock, Thread, Event, local
 from typing import Any
 from urllib.parse import urlencode
+from weakref import WeakValueDictionary
 
 from services.browser_sentinel import browser_sentinel_enabled, has_web_session, normalize_web_session_token
-from services.config import config
-from services.image_quota import active_image_limit, CHECK_RETRY, ImageQuotaExceeded
+from services.config import config, DATA_DIR
+from services.image_quota import active_image_limit, CHECK_RETRY, ImageQuotaExceeded, resolve_image_reset, resolve_image_cooldown
+from services.image_quota_ledger import ImageQuotaLedger
 from services.log_service import (
     LOG_TYPE_ACCOUNT,
     log_service,
 )
 from services.storage.base import StorageBackend
 from utils.helper import anonymize_token
+
+
+class AccountPreflightUnavailable(RuntimeError):
+    """未提交生图的暂时性选号失败，不代表账号图像额度耗尽。"""
+    status_code = 503
+    before_generation_submit = True
+
+    def to_openai_error(self):
+        return {"error": {"message": "图片账号预检暂时不可用，请稍后重试", "type": "service_unavailable",
+                          "param": None, "code": "image_account_preflight_unavailable"}}
+
+
+class AccountPreflightTimeout(AccountPreflightUnavailable, TimeoutError):
+    """只携带阶段的预算耗尽信号；不得把锁等待误记成凭据失效。"""
+    def __init__(self, stage: str):
+        self.preflight_stage = stage
+        super().__init__("image account selection deadline exceeded" if stage == "selection_deadline"
+                         else f"image account preflight deadline exceeded: {stage}")
+
+
+def _preflight_budget(method):
+    signature = inspect.signature(method)
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        deadline = signature.bind(self, *args, **kwargs).arguments.get("request_deadline")
+        if deadline is None:
+            return method(self, *args, **kwargs)
+        self._preflight_timeout(deadline)
+        with self._preflight_scope(deadline):
+            return method(self, *args, **kwargs)
+    return wrapped
 
 
 class AccountService:
@@ -50,17 +87,76 @@ class AccountService:
     _relogin_progress: dict[str, dict] = {}
     _relogin_progress_lock = Lock()
 
-    def __init__(self, storage_backend: StorageBackend):
+    def __init__(self, storage_backend: StorageBackend, *, image_ledger: ImageQuotaLedger | None = None):
         self.storage = storage_backend
         self._lock = Lock()
-        self._token_refresh_lock = Lock()
+        self._preflight_local = local()
+        self._image_slot_wake = Event()
+        # 按稳定账号身份串行轮换，避免一个慢刷新占用全号池；等待者保有强引用。
+        self._token_refresh_locks: WeakValueDictionary[str, Any] = WeakValueDictionary()
         self._image_slot_condition = Condition(self._lock)
         self._index = 0
+        self._image_ledger = image_ledger or ImageQuotaLedger()
+        self._image_untracked_slots: dict[str, int] = {}
+        self._image_dispatch_sequence = 0
+        self._image_last_dispatch: dict[str, int] = {}
+        self._image_refresh_times: dict[str, float] = {}
+        self.image_limit_wake = Event()
+        self._image_refresh_locks: dict[str, Lock] = {}
         self._accounts = self._load_accounts()
         self._image_inflight: dict[str, int] = {}
         self._token_aliases: dict[str, str] = {}
-        self._image_probe_leases: dict[str, str] = {}
+        # 恢复验证属于一次生成，不能被同账号旧请求借用或由迟到结果提前解除。
+        self._image_probe_leases: dict[str, tuple[str, str | None]] = {}
         self._cumulative_total = self._load_cumulative_total()
+        # 重启也校正旧版本留下的“正常但预算被pending占满”状态，不补额、不改租约。
+        reconciled = False
+        for account in self._accounts.values():
+            budget = self._image_ledger.view(account["management_id"])
+            if budget is not None:
+                reconciled = self._align_image_budget_status(account, budget) or reconciled
+        if reconciled:
+            self._save_accounts()
+
+    @contextmanager
+    def _preflight_scope(self, deadline):
+        previous = getattr(self._preflight_local, "budget", None)
+        budget = {"deadline": min(deadline, previous["deadline"]) if previous else deadline,
+                  "stats": previous["stats"] if previous else {"global_lock_wait_ms": 0.0}}
+        self._preflight_local.budget = budget
+        try:
+            yield budget
+        finally:
+            self._preflight_local.budget = previous
+
+    @contextmanager
+    def _account_lock(self, deadline=None, *, immediate=False):
+        """全局锁同样消耗预检时间；后台维护不设请求期限。"""
+        budget = getattr(self._preflight_local, "budget", None)
+        if budget:
+            deadline = min(deadline, budget["deadline"]) if deadline is not None else budget["deadline"]
+        started = time.monotonic()
+        if immediate:
+            if budget:
+                self._preflight_timeout(budget["deadline"], stage="global_lock")
+            acquired = self._lock.acquire(blocking=False)
+        elif deadline is None:
+            acquired = self._lock.acquire()
+        else:
+            remaining = max(0.0, deadline - started)
+            acquired = self._lock.acquire(timeout=remaining) if remaining else False
+        if budget:
+            budget["stats"]["global_lock_wait_ms"] += max(0.0, time.monotonic()-started)*1000
+        if not acquired:
+            raise AccountPreflightTimeout("global_lock")
+        try:
+            if budget:
+                self._preflight_timeout(budget["deadline"], stage="global_lock")
+            if deadline is not None and not immediate:
+                self._preflight_timeout(deadline, stage="global_lock")
+            yield
+        finally:
+            self._lock.release()
 
     def _get_cumulative_file(self) -> Path:
         from services.config import DATA_DIR
@@ -135,8 +231,9 @@ class AccountService:
         for account in loaded.values():
             limit = active_image_limit(account)
             if limit and limit.get("state") in ("probing", "probe_ready"):
-                # 进程内验证槽不会跨重启存活；重新查询后才允许下一次业务验证。
-                account["image_limit"] = {**limit, "state": "awaiting_check", "next_check_at": 0}
+                # 进程内验证槽不会跨重启存活；到期后重新开放一次业务验证。
+                next_check = max(float(limit.get("next_check_at") or 0), time.time() + CHECK_RETRY) if limit.get("state") == "probing" else 0
+                account["image_limit"] = {**limit, "state": "awaiting_check", "next_check_at": next_check}
         if any(self._source_access_only(item) != item for item in accounts if isinstance(item, dict)):
             self.storage.save_accounts(list(loaded.values()))
         return loaded
@@ -261,6 +358,15 @@ class AccountService:
             normalized["export_type"] = "codex"
             normalized.pop("type", None)
         normalized["type"] = normalized.get("type") or "free"
+        plan = str(normalized["type"]).strip().casefold()
+        default_priority = 0 if plan == "self_serve_business_prolite" else 1 if plan in {"edu", "edu_plus", "education"} else 2
+        manual = normalized.get("image_priority_mode") == "manual"
+        priority = normalized.get("image_priority")
+        if not manual or type(priority) is not int or not 0 <= priority <= 1000000:
+            priority, manual = default_priority, False
+        normalized["image_priority"] = priority
+        normalized["image_priority_mode"] = "manual" if manual else "auto"
+        normalized["image_quota_cap"] = 1000 if plan == "self_serve_business_prolite" else None
         normalized["status"] = normalized.get("status") or "正常"
         normalized["quota"] = max(0, int(normalized.get("quota") if normalized.get("quota") is not None else 0))
         normalized["email"] = normalized.get("email") or None
@@ -292,7 +398,7 @@ class AccountService:
         limit = active_image_limit(normalized)
         if limit:
             normalized["quota"] = 0
-            if normalized["status"] != "禁用":
+            if normalized["status"] not in {"禁用", "异常"}:
                 normalized["status"] = "限流"
             normalized["restore_at"] = self._timestamp_to_iso(limit.get("restore_at"))
         management_id = normalized.get("management_id")
@@ -371,18 +477,18 @@ class AccountService:
     def resolve_access_token(self, access_token: str) -> str:
         if not access_token:
             return ""
-        with self._lock:
+        with self._account_lock():
             return self._resolve_access_token_locked(access_token)
 
     def _get_account_for_token(self, access_token: str) -> tuple[str, dict | None]:
-        with self._lock:
+        with self._account_lock():
             resolved = self._resolve_access_token_locked(access_token)
             account = self._accounts.get(resolved)
             return resolved, dict(account) if account else None
 
     def _record_token_refresh_error(self, access_token: str, event: str, error: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
+        with self._account_lock():
             resolved = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(resolved)
             if current is None:
@@ -434,10 +540,24 @@ class AccountService:
         due_at = anchor + timedelta(seconds=self._REFRESH_TOKEN_KEEPALIVE_SECONDS)
         return due_at if due_at <= now else None
 
-    def _request_access_token_refresh(self, refresh_token: str, account: dict | None = None) -> dict[str, str]:
+    @staticmethod
+    def _preflight_timeout(request_deadline: float | None, cap: float = 60.0,
+                           *, stage: str = "remote_profile") -> float:
+        if request_deadline is None:
+            return cap
+        if type(request_deadline) not in (int, float) or not math.isfinite(request_deadline):
+            raise ValueError("invalid account preflight deadline")
+        remaining = request_deadline - time.monotonic()
+        if remaining <= 0:
+            raise AccountPreflightTimeout(stage)
+        return min(cap, remaining)
+
+    def _request_access_token_refresh(self, refresh_token: str, account: dict | None = None,
+                                      *, request_deadline: float | None = None) -> dict[str, str]:
         from curl_cffi import requests
         from services.proxy_service import proxy_settings
 
+        self._preflight_timeout(request_deadline, stage="token_refresh")
         session = requests.Session(**proxy_settings.build_session_kwargs(account=account, impersonate="chrome110", verify=True))
         try:
             response = session.post(
@@ -452,7 +572,7 @@ class AccountService:
                     "refresh_token": refresh_token,
                     "client_id": self._oauth_client_id(account or {}),
                 },
-                timeout=60,
+                timeout=self._preflight_timeout(request_deadline, stage="token_refresh"),
             )
             data = response.json() if response.text else {}
             if response.status_code != 200 or not isinstance(data, dict) or not data.get("access_token"):
@@ -521,6 +641,7 @@ class AccountService:
             if rotated:
                 self._accounts.pop(old_token, None)
                 self._token_aliases[old_token] = new_token
+                self._image_untracked_slots[new_token] = self._image_untracked_slots.get(new_token, 0) + self._image_untracked_slots.pop(old_token, 0)
                 old_inflight = int(self._image_inflight.pop(old_token, 0))
                 if old_inflight:
                     self._image_inflight[new_token] = int(self._image_inflight.get(new_token, 0)) + old_inflight
@@ -530,6 +651,7 @@ class AccountService:
             self._accounts[new_token] = account
             self._save_accounts()
             self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
 
         log_service.add(
             LOG_TYPE_ACCOUNT,
@@ -598,13 +720,38 @@ class AccountService:
         self.update_account(rotated_token, updates, quiet=True)
         return rotated_token
 
-    def refresh_access_token(self, access_token: str, *, force: bool = False, event: str = "refresh_access_token") -> str:
+    @_preflight_budget
+    def refresh_access_token(self, access_token: str, *, force: bool = False, event: str = "refresh_access_token",
+                             request_deadline: float | None = None) -> str:
         if not access_token:
             return ""
-        with self._token_refresh_lock:
+        self._preflight_timeout(request_deadline, stage="token_refresh_lock")
+        with self._account_lock():
+            initial_token = self._resolve_access_token_locked(access_token)
+            initial = self._accounts.get(initial_token)
+            if not initial:
+                return access_token
+            ref = initial["management_id"]
+            initial_revision = (initial_token, initial.get("refresh_token"), initial.get("last_token_refresh_at"))
+            refresh_lock = self._token_refresh_locks.get(ref)
+            if refresh_lock is None:
+                refresh_lock = Lock()
+                self._token_refresh_locks[ref] = refresh_lock
+        if request_deadline is None:
+            refresh_lock.acquire()
+        elif not refresh_lock.acquire(timeout=self._preflight_timeout(request_deadline, stage="token_refresh_lock")):
+            raise AccountPreflightTimeout("token_refresh_lock")
+        try:
+            self._preflight_timeout(request_deadline, stage="token_refresh_lock")
             resolved_token, account = self._get_account_for_token(access_token)
             if not account:
                 return access_token
+            if account["management_id"] != ref:
+                raise RuntimeError("account identity changed during token refresh")
+            # 等待期间同账号已经轮换时，强制刷新也必须复用新凭据，避免重复消费refresh_token。
+            revision = (resolved_token, account.get("refresh_token"), account.get("last_token_refresh_at"))
+            if revision != initial_revision:
+                return resolved_token
             if self.is_sub2api_managed(account):
                 return str(account.get("access_token") or resolved_token)
             if self._is_firefly_account(account):
@@ -618,8 +765,13 @@ class AccountService:
             if not force and self._recent_token_refresh_error(account):
                 return active_token
             try:
-                token_data = self._request_access_token_refresh(refresh_token, account)
+                options = {"request_deadline": request_deadline} if request_deadline is not None else {}
+                token_data = self._request_access_token_refresh(refresh_token, account, **options)
+            except AccountPreflightTimeout:
+                raise
             except Exception as exc:
+                # 网络时间预算用完后交回选号逻辑；不再串行查询旧token或启动额外登录。
+                self._preflight_timeout(request_deadline, stage="token_refresh")
                 error_str = str(exc or "")
                 self._record_token_refresh_error(active_token, event, error_str)
                 # 如果是 app_session_terminated 错误，尝试密码重新登录
@@ -636,7 +788,12 @@ class AccountService:
                         )
                         t.start()
                 return active_token
-            return self._apply_refreshed_tokens(active_token, token_data, event)
+            rotated_token = self._apply_refreshed_tokens(active_token, token_data, event)
+            # 刷新凭据可能已被上游轮换：即使到期也先落盘，再停止后续资料查询。
+            self._preflight_timeout(request_deadline, stage="token_refresh")
+            return rotated_token
+        finally:
+            refresh_lock.release()
 
     def _password_re_login_thread(self, access_token: str, email: str, password: str, event: str, progress_id: str | None = None) -> None:
         """密码重新登录线程入口"""
@@ -1002,7 +1159,7 @@ class AccountService:
             session.close()
 
     def list_expiring_access_tokens(self) -> list[str]:
-        with self._lock:
+        with self._account_lock():
             return [
                 token
                 for account in self._accounts.values()
@@ -1014,7 +1171,7 @@ class AccountService:
     def list_refresh_token_keepalive_tokens(self) -> list[str]:
         now = datetime.now(timezone.utc)
         due_items: list[tuple[datetime, str]] = []
-        with self._lock:
+        with self._account_lock():
             for account in self._accounts.values():
                 due_at = self._refresh_token_keepalive_due_at(account, now)
                 token = str(account.get("access_token") or "").strip()
@@ -1051,8 +1208,136 @@ class AccountService:
         }
 
     def list_tokens(self) -> list[str]:
-        with self._lock:
+        with self._account_lock():
             return list(self._accounts)
+
+    def _observe_image_budget(self, account: dict, *, remaining=None):
+        ref = account["management_id"]
+        existing = self._image_ledger.view(ref)
+        if remaining is None and existing is not None:
+            if existing["cap"] != account.get("image_quota_cap"):
+                existing = self._image_ledger.set_cap(ref, account.get("image_quota_cap"))
+            view = existing
+        else:
+            snapshot = next((q for q in account.get("limits_progress", [])
+                             if isinstance(q, dict) and q.get("feature_name") == "image_gen"), {})
+            amount = account.get("quota", 0) if remaining is None else remaining
+            if existing is None and active_image_limit(account):
+                amount = snapshot.get("remaining", amount)
+            amount = amount if type(amount) is int and 0 <= amount <= 10**9 else 0
+            reset = resolve_image_cooldown(snapshot, now=time.time())["restore_at"]
+            view = self._image_ledger.observe(ref, cap=account.get("image_quota_cap"), remaining=amount, reset_at=reset, authoritative=remaining is not None or amount > 0 or bool(snapshot))
+        if account.get("image_quota_cap") == 1000:
+            if not view["local_budget"]:
+                view = self._image_ledger.enable_local_budget(ref)
+            if not active_image_limit(account) and account.get("status") not in {"禁用", "异常", "限流"}:
+                # 调度、成功扣减和API展示都用同一余额，避免原始119在后台先耗尽。
+                account["quota"] = view["available"] + view["reserved"] + view["uncertain"]
+        return view
+
+    def _align_image_budget_status(self, account: dict, budget: dict) -> bool:
+        """资料中的正常只证明账号有效，不能覆盖本地不确定消耗导致的预算阻断。"""
+        if active_image_limit(account) or account.get("status") in {"禁用", "异常"}:
+            return False
+        if budget["available"] > 0:
+            if account.pop("image_quota_blocked", False):
+                # 仅解除本函数登记的本地阻断；真实冷却及人工停用不受影响。
+                account["status"] = "正常"
+                account["restore_at"] = None
+                return True
+            return False
+        token = account.get("access_token")
+        if (account.get("status") != "正常" or budget["reserved"] > 0
+                or self._image_inflight.get(token, 0) > 0):
+            # 最后一张可能已经预占/提交；暂时没有空闲额度不能撤销它的提交许可。
+            return False
+        account["status"] = "限流"
+        account["image_quota_blocked"] = True
+        account["restore_at"] = self._timestamp_to_iso(budget.get("reset_at")) or None
+        return True
+
+    def _image_quota_view(self, account: dict) -> dict:
+        view = self._observe_image_budget(account)
+        untracked = self._image_untracked_slots.get(account.get("access_token"), 0)
+        available = max(0, view["available"] - untracked)
+        if active_image_limit(account) or account.get("status") in {"禁用", "异常", "限流"}:
+            available = 0
+        return {**account, "image_quota_cap": account.get("image_quota_cap"),
+                "image_quota_used": view["used"], "image_quota_reserved": view["reserved"] + untracked,
+                "image_quota_uncertain": view["uncertain"], "image_quota_available": available,
+                "image_quota_baseline": view["baseline"],
+                "image_quota_reset_at": self._timestamp_to_iso(view["reset_at"]) or None,
+                "quota": available}
+
+    def _image_recovery_balance(self, account: dict) -> int:
+        """成功验证后的本地周期基线；不是上游真实剩余额度的承诺。"""
+        cap = account.get("image_quota_cap")
+        if type(cap) is int and cap > 0:
+            return cap
+        budget = self._observe_image_budget(account)
+        values = [1, budget["balance"], account.get("quota"),
+                  (account.get("image_limit") or {}).get("recovery_budget")]
+        values.extend(row.get("remaining") for row in account.get("limits_progress", [])
+                      if isinstance(row, dict) and row.get("feature_name") == "image_gen")
+        return max(value for value in values if type(value) is int and 0 < value <= 10**9)
+
+    def _image_probe_settlement(self, account: dict, limit: dict) -> dict:
+        if limit.get("source") in {"upstream_http_image_throttle", "upstream_http_conversation_throttle"}:
+            return {"recover_throttle": True}
+        return {"recovery_balance": self._image_recovery_balance(account)}
+
+    def assert_image_submission_allowed(self, access_token: str, generation_id: str | None = None,
+                                        *, continuation_conversation_id: str | None = None) -> None:
+        """预检和上传之后再次取得提交许可；冷却生效后不允许旧预占继续开始生成。"""
+        with self._image_slot_condition:
+            token = self._resolve_access_token_locked(access_token)
+            account = self._accounts.get(token)
+            if not account or account.get("status") in {"禁用", "异常"}:
+                error = RuntimeError("image account disabled or unavailable before submission")
+                error.before_generation_submit = True
+                raise error
+            limit = active_image_limit(account)
+            own_probe = limit and limit.get("state") == "probing" and self._image_probe_leases.get(token) == (limit.get("event_id"), generation_id)
+            if limit and not own_probe:
+                error = ImageQuotaExceeded(limit)
+                error.before_generation_submit = True
+                raise error
+            if not limit and (account.get("status") == "限流" or int(account.get("quota") or 0) <= 0):
+                raise RuntimeError("image account quota unavailable before submission")
+            if continuation_conversation_id is not None:
+                if (not generation_id or not isinstance(continuation_conversation_id, str)
+                        or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", continuation_conversation_id)):
+                    raise ValueError("invalid image continuation identity")
+                # 原生成已经提交，只能在同账号同会话继续；绝不放宽submit的一次性门禁。
+                self._image_ledger.assert_continuation(generation_id, account["management_id"], continuation_conversation_id)
+            elif generation_id:
+                self._image_ledger.submit(generation_id)
+
+    def bind_image_generation(self, generation_id: str, conversation_id: str) -> None:
+        if generation_id and conversation_id:
+            self._image_ledger.bind_conversation(generation_id, conversation_id)
+
+    def complete_image_generation_from_resume(self, access_token: str, conversation_id: str) -> bool:
+        with self._image_slot_condition:
+            token = self._resolve_access_token_locked(access_token)
+            account = self._accounts.get(token)
+            limit = active_image_limit(account)
+            owns_probe = bool(account and account.get("status") not in {"禁用", "异常"} and limit
+                and limit.get("state") in {"awaiting_check", "probe_ready"}
+                and limit.get("probe_conversation_id") == conversation_id)
+            settlement = self._image_probe_settlement(account, limit) if owns_probe else {}
+            if not account or not self._image_ledger.complete_conversation(account["management_id"], conversation_id, **settlement):
+                return False
+            account["success"] = int(account.get("success") or 0) + 1
+            budget = self._image_ledger.view(account["management_id"])
+            account["quota"] = budget["available"] + budget["reserved"] + budget["uncertain"]
+            if not active_image_limit(account) and account.get("status") not in {"禁用", "异常", "限流"}:
+                account["status"] = "正常" if account["quota"] else "限流"
+            self._align_image_budget_status(account, budget)
+            self._save_accounts()
+            self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
+            return True
 
     def _list_ready_candidate_tokens(
             self,
@@ -1062,22 +1347,18 @@ class AccountService:
             plan_types: set[str] | tuple[str, ...] | None = None,
     ) -> list[str]:
         excluded = set(excluded_tokens or set())
+        # 预检超时前可能已保存轮换凭据；排除旧token也必须排除同账号的新别名。
+        excluded.update(self._resolve_access_token_locked(token) for token in tuple(excluded))
         tokens = [
             token
             for item in self._accounts.values()
-            if self._is_image_account_available(item)
+            if (token := item.get("access_token") or "") and token not in excluded
+               and self._is_image_account_available(item)
                and self._account_matches_plan_type(item, plan_type)
                and self._account_matches_any_plan_type(item, plan_types)
                and self._account_matches_source_type(item, source_type)
-               and (token := item.get("access_token") or "")
-               and token not in excluded
+               and (active_image_limit(item) or self._image_quota_view(item)["image_quota_available"] > 0)
         ]
-        # 原生网页路径优先选择带完整会话的账号；保留显式套餐筛选和原有并发槽。
-        # 未配置浏览器进程或使用 Codex 来源时，沿用原选择逻辑。
-        if browser_sentinel_enabled() and source_type != "codex":
-            complete = [token for token in tokens if has_web_session(self._accounts[token])]
-            if complete:
-                return complete
         return tokens
 
     def _list_available_candidate_tokens(
@@ -1100,21 +1381,42 @@ class AccountService:
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            generation_id: str | None = None,
+            wait_timeout_secs: float = 15.0,
     ) -> str:
-        with self._image_slot_condition:
-            while True:
-                if not self._list_ready_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types):
+        if type(wait_timeout_secs) not in (int, float) or not math.isfinite(wait_timeout_secs) or wait_timeout_secs < 0:
+            raise ValueError("invalid image account wait timeout")
+        deadline = time.monotonic() + wait_timeout_secs
+        while True:
+            with self._account_lock(deadline, immediate=wait_timeout_secs == 0):
+                ready = self._list_ready_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types)
+                if wait_timeout_secs > 0:
+                    self._preflight_timeout(deadline, stage="candidate_scan")
+                if not ready:
                     raise RuntimeError(
                         f"no available {plan_type or source_type or ''} image quota".replace("  ", " ").strip()
                         if plan_type or source_type else "no available image quota"
                     )
-                tokens = self._list_available_candidate_tokens(excluded_tokens, plan_type, source_type, plan_types)
+                # 本次锁内已完成可用额度筛选，避免同一轮反复扫全池/查询账本。
+                concurrency = max(1, int(config.image_account_concurrency or 1))
+                tokens = [t for t in ready if self._image_inflight.get(t, 0) <
+                          (1 if active_image_limit(self._accounts[t]) else concurrency)]
                 if tokens:
-                    access_token = tokens[self._index % len(tokens)]
-                    self._index += 1
+                    best = min(self._accounts[t]["image_priority"] for t in tokens)
+                    tokens = [t for t in tokens if self._accounts[t]["image_priority"] == best]
+                    if browser_sentinel_enabled() and source_type != "codex":
+                        complete = [t for t in tokens if has_web_session(self._accounts[t])]
+                        tokens = complete or tokens
+                    access_token = min(tokens, key=lambda t:self._image_last_dispatch.get(self._accounts[t]["management_id"], 0))
+                    if wait_timeout_secs > 0:
+                        self._preflight_timeout(deadline, stage="candidate_reservation")
+                    self._image_dispatch_sequence += 1
+                    self._image_last_dispatch[self._accounts[access_token]["management_id"]] = self._image_dispatch_sequence
                     current = self._accounts[access_token]
                     limit = active_image_limit(current)
                     if limit:
+                        if not generation_id:
+                            raise RuntimeError("image recovery validation requires generation identity")
                         self._accounts[access_token] = self._normalize_account({**current,
                             "image_limit": {**limit, "state": "probing", "probe_conversation_id": ""}})
                         try:
@@ -1122,30 +1424,58 @@ class AccountService:
                         except Exception:
                             self._accounts[access_token] = current
                             raise
-                        self._image_probe_leases[access_token] = str(limit.get("event_id") or "")
+                        self._image_probe_leases[access_token] = (str(limit.get("event_id") or ""), generation_id)
+                    if generation_id:
+                        try:
+                            self._observe_image_budget(current)
+                            if wait_timeout_secs > 0:
+                                self._preflight_timeout(deadline, stage="candidate_reservation")
+                            reserved = self._image_ledger.reserve(current["management_id"], generation_id,
+                                                                 allow_unavailable=bool(limit))
+                            if not reserved:
+                                raise RuntimeError("image quota reservation unavailable")
+                        except Exception:
+                            if limit:
+                                self._accounts[access_token] = current
+                                self._image_probe_leases.pop(access_token, None)
+                                self._save_accounts()
+                            raise
+                    else:
+                        self._image_untracked_slots[access_token] = self._image_untracked_slots.get(access_token, 0) + 1
                     self._image_inflight[access_token] = int(self._image_inflight.get(access_token, 0)) + 1
                     return access_token
-                self._image_slot_condition.wait(timeout=1.0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AccountPreflightTimeout("candidate_queue")
+                self._image_slot_wake.clear()
+            # Condition.wait 会无期限重新取得全局锁；显式释放后按剩余预算重入。
+            self._image_slot_wake.wait(timeout=min(remaining, 1.0))
 
-    def release_image_slot(self, access_token: str) -> None:
+    def release_image_slot(self, access_token: str, *, generation_id: str | None = None, resume: bool = False) -> None:
         if not access_token:
             return
         with self._image_slot_condition:
             access_token = self._resolve_access_token_locked(access_token)
+            if generation_id:
+                self._image_ledger.finish(generation_id, success=False)
+            elif not resume:
+                self._image_untracked_slots[access_token] = max(0, self._image_untracked_slots.get(access_token, 0)-1)
             current_inflight = int(self._image_inflight.get(access_token, 0))
             if current_inflight <= 1:
                 self._image_inflight.pop(access_token, None)
             else:
                 self._image_inflight[access_token] = current_inflight - 1
-            if current_inflight <= 1:
-                lease = self._image_probe_leases.pop(access_token, None)
+            lease = self._image_probe_leases.get(access_token)
+            if not resume and lease and lease[1] == generation_id:
+                self._image_probe_leases.pop(access_token, None)
                 current = self._accounts.get(access_token)
                 limit = active_image_limit(current)
-                if lease and limit and limit.get("state") == "probing" and lease == limit.get("event_id"):
+                if limit and limit.get("state") == "probing" and lease[0] == limit.get("event_id"):
                     self._accounts[access_token] = self._normalize_account({**current, "image_limit": {
                         **limit, "state": "awaiting_check", "next_check_at": time.time() + CHECK_RETRY}})
                     self._save_accounts()
             self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
 
     @classmethod
     def _image_account_ref_from_record(cls, account: dict) -> str:
@@ -1179,8 +1509,14 @@ class AccountService:
                     raise ValueError("original image account is no longer available")
                 for token in matches:
                     limit = active_image_limit(self._accounts[token])
-                    if limit and conversation_id and limit.get("conversation_id") == conversation_id:
-                        raise ImageQuotaExceeded(limit)
+                    if limit:
+                        if limit.get("source") == "upstream_http_conversation_throttle":
+                            due_at = max(float(limit.get("restore_at") or 0), float(limit.get("next_check_at") or 0))
+                            if time.time() < due_at:
+                                raise ImageQuotaExceeded(limit)
+                            # 到期仅允许读取既有会话；不解除新生图限流，也不要求先生成另一张图验证。
+                        elif conversation_id and limit.get("conversation_id") == conversation_id:
+                            raise ImageQuotaExceeded(limit)
                     if self._image_inflight.get(token, 0) < max(1, config.image_account_concurrency):
                         self._image_inflight[token] = self._image_inflight.get(token, 0) + 1
                         return token
@@ -1189,53 +1525,156 @@ class AccountService:
                     raise RuntimeError("original image account is busy; try resuming later")
                 self._image_slot_condition.wait(timeout=min(1.0, remaining))
 
-    def get_available_access_token(
+    def get_available_access_token(self, plan_type=None, source_type=None, plan_types=None, generation_id=None):
+        with self._preflight_scope(time.monotonic() + 15.0):
+            return self._select_image_account(plan_type, source_type, plan_types, generation_id)
+
+    def _select_image_account(
             self,
             plan_type: str | None = None,
             source_type: str | None = None,
             plan_types: set[str] | tuple[str, ...] | None = None,
+            generation_id: str | None = None,
     ) -> str:
         """从候选池中获取一个可用的图片生图 token。
 
         基于本地缓存做初筛，然后通过 fetch_remote_info 做远程验证（token 有效性、配额等）。
         限制最大尝试次数防止 token rotation 导致无限循环。
         """
-        max_attempts = 20  # 防止无限循环
+        max_attempts = 3  # 预检最多尝试三个账号；不因坏账号队列延长请求数分钟
+        selection_started = time.monotonic()
+        selection_deadline = self._preflight_local.budget["deadline"]
         attempted_tokens: set[str] = set()
-        for _attempt in range(max_attempts):
-            access_token = self._acquire_next_candidate_token(
-                excluded_tokens=attempted_tokens,
-                plan_type=plan_type,
-                source_type=source_type,
-                plan_types=plan_types,
-            )
-            attempted_tokens.add(access_token)
+        attempts = 0
+
+        def diagnostic(event, **fields):
             try:
-                account = self.fetch_remote_info(access_token, "get_available_access_token")
+                now = time.monotonic()
+                detail = {"event": event, "elapsed_ms": round(max(0.0, now-selection_started)*1000, 2),
+                          "remaining_ms": round(max(0.0, selection_deadline-now)*1000, 2),
+                          "global_lock_wait_ms": round(self._preflight_local.budget["stats"]["global_lock_wait_ms"], 2), **fields}
+                if isinstance(generation_id, str) and 0 < len(generation_id) <= 128:
+                    detail["generation_ref"] = hashlib.sha256(generation_id.encode()).hexdigest()[:32]
+                # 仅写白名单字段；存储故障不能改变原有调度、释放和异常语义。
+                log_service.add(LOG_TYPE_ACCOUNT, "图片账号预检诊断", detail)
             except Exception:
-                self.release_image_slot(access_token)
+                pass
+
+        for _attempt in range(max_attempts):
+            if time.monotonic() >= selection_deadline:
+                diagnostic("image_account_selection_exhausted", attempts=attempts, reason="selection_deadline")
+                raise AccountPreflightTimeout("selection_deadline")
+            try:
+                access_token = self._acquire_next_candidate_token(
+                    excluded_tokens=attempted_tokens,
+                    plan_type=plan_type,
+                    source_type=source_type,
+                    plan_types=plan_types, generation_id=generation_id, wait_timeout_secs=max(0.0, selection_deadline-time.monotonic()),
+                )
+            except Exception as exc:
+                diagnostic("image_account_selection_exhausted", attempts=attempts,
+                           reason="candidate_acquisition_failed", exception_type=type(exc).__name__[:80])
+                if attempts and not isinstance(exc, AccountPreflightUnavailable):
+                    raise AccountPreflightUnavailable("image account preflight unavailable") from None
+                raise
+            attempted_tokens.add(access_token)
+            attempts += 1
+            ref = ""
+            stage = "refresh_lock"
+            lock_started = time.monotonic()
+            lock_wait_ms = remote_ms = 0.0
+            remote_started = None
+            try:
+                self._preflight_timeout(selection_deadline, stage="selection_deadline")
+                current = self.get_account(access_token) or {}
+                ref = current.get("management_id", "")
+                with self._account_lock():
+                    refresh_lock = self._image_refresh_locks.setdefault(ref, Lock())
+                with self._account_lock():
+                    alternatives = self._list_ready_candidate_tokens(attempted_tokens, plan_type, source_type, plan_types)
+                remaining_attempts = min(max_attempts-_attempt, 1+len(alternatives))
+                now = time.monotonic()
+                # 总期限仍为15秒；有备选时为每个预检（含锁等待）保留一份剩余时间。
+                # 没有备选时允许唯一账号用完整余量，避免把正常但稍慢的预检提前判失败。
+                preflight_deadline = now + max(0.0, selection_deadline-now) / remaining_attempts
+                lock_started = time.monotonic()
+                self._preflight_timeout(preflight_deadline, stage="refresh_lock")
+                if not refresh_lock.acquire(timeout=max(0.0, preflight_deadline-time.monotonic())):
+                    raise AccountPreflightTimeout("refresh_lock")
+                lock_wait_ms = max(0.0, time.monotonic()-lock_started)*1000
+                try:
+                    self._preflight_timeout(preflight_deadline, stage="refresh_lock")
+                    stage = "remote_profile"
+                    fresh = time.monotonic() - self._image_refresh_times.get(ref, float("-inf")) < 60
+                    if fresh or self._owns_image_probe(access_token, generation_id):
+                        _, current = self._get_account_for_token(access_token)
+                        account = dict(current) if current else {}
+                    else:
+                        remote_started = time.monotonic()
+                        account = self.fetch_remote_info(access_token, "get_available_access_token", request_deadline=preflight_deadline)
+                        remote_ms = max(0.0, time.monotonic()-remote_started)*1000
+                        self._preflight_timeout(preflight_deadline)
+                        self._image_refresh_times[ref] = time.monotonic()
+                        _, raw_account = self._get_account_for_token(str((account or {}).get("access_token") or access_token))
+                        account = dict(raw_account) if raw_account else {}
+                    self._preflight_timeout(preflight_deadline)
+                finally:
+                    refresh_lock.release()
+            except Exception as exc:
+                if stage == "refresh_lock":
+                    lock_wait_ms = max(0.0, time.monotonic()-lock_started)*1000
+                elif remote_started is not None:
+                    remote_ms = max(0.0, time.monotonic()-remote_started)*1000
+                self.release_image_slot(access_token, generation_id=generation_id)
+                status = None if isinstance(exc, AccountPreflightUnavailable) else getattr(exc, "status_code", None)
+                failure_stage = exc.preflight_stage if isinstance(exc, AccountPreflightTimeout) else stage
+                diagnostic("image_account_preflight_failed", attempt=attempts, stage=failure_stage,
+                           account_ref=ref if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{64}", ref) else "",
+                           lock_wait_ms=round(lock_wait_ms, 2), remote_ms=round(remote_ms, 2),
+                           exception_type=type(exc).__name__[:80],
+                           http_status=status if type(status) is int and 100 <= status <= 599 else None)
                 continue
             # fetch_remote_info 内部可能因 token rotation 导致 access_token 变化，
             # 把新 token 也加入排除列表，防止重复尝试
             resolved = str((account or {}).get("access_token") or "")
             if resolved and resolved != access_token:
                 attempted_tokens.add(resolved)
-            if (
-                    (self._is_image_account_available(account or {}) or self._owns_image_probe(str((account or {}).get("access_token") or access_token)))
-                    and self._account_matches_plan_type(account or {}, plan_type)
-                    and self._account_matches_any_plan_type(account or {}, plan_types)
-                    and self._account_matches_source_type(account or {}, source_type)
-            ):
-                return str((account or {}).get("access_token") or access_token)
-            self.release_image_slot(access_token)
-        raise RuntimeError(
-            f"no available {plan_type or source_type or ''} image quota (tried {len(attempted_tokens)} tokens)".replace("  ", " ").strip()
-            if plan_type or source_type else f"no available image quota (tried {len(attempted_tokens)} tokens)"
-        )
+            try:
+                with self._account_lock(deadline=selection_deadline):
+                    selected_token = self._resolve_access_token_locked(resolved or access_token)
+                    account = self._accounts.get(selected_token) or {}
+                    limit = active_image_limit(account)
+                    own_probe = bool(limit and limit.get("state") == "probing"
+                                     and self._image_probe_leases.get(selected_token) == (limit.get("event_id"), generation_id))
+                    eligible = ((self._is_image_account_available(account) or own_probe)
+                                and self._account_matches_plan_type(account, plan_type)
+                                and self._account_matches_any_plan_type(account, plan_types)
+                                and self._account_matches_source_type(account, source_type))
+                    # 远程预检或管理员操作可能改变套餐/优先级；只复核尚未提交的分配。
+                    # 当前请求已预占最后一张时仍可继续，比较的只是其他账号的空闲容量。
+                    alternatives = self._list_available_candidate_tokens(attempted_tokens, plan_type, source_type, plan_types)
+                    higher_available = eligible and any(
+                        self._accounts[token]["image_priority"] < account["image_priority"] for token in alternatives)
+                    deadline_expired = time.monotonic() >= selection_deadline
+                    if eligible and not higher_available and not deadline_expired:
+                        return selected_token
+            except Exception as exc:
+                self.release_image_slot(access_token, generation_id=generation_id)
+                diagnostic("image_account_selection_exhausted", attempts=attempts,
+                           reason="selection_deadline" if isinstance(exc, AccountPreflightTimeout) else "eligibility_error")
+                raise
+            self.release_image_slot(access_token, generation_id=generation_id)
+            diagnostic("image_account_preflight_failed", attempt=attempts, stage="eligibility",
+                       account_ref=ref if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{64}", ref) else "",
+                       reason="selection_deadline" if deadline_expired else "higher_priority_available" if higher_available else "eligibility_changed",
+                       lock_wait_ms=round(lock_wait_ms, 2), remote_ms=round(remote_ms, 2),
+                       exception_type="", http_status=None)
+        diagnostic("image_account_selection_exhausted", attempts=attempts, reason="attempts_exhausted")
+        raise AccountPreflightUnavailable(f"image account preflight unavailable (tried {attempts} tokens)")
 
     def get_text_access_token(self, excluded_tokens: set[str] | None = None) -> str:
         excluded = set(excluded_tokens or set())
-        with self._lock:
+        with self._account_lock():
             candidates = [
                 token
                 for account in self._accounts.values()
@@ -1252,7 +1691,7 @@ class AccountService:
     def mark_text_used(self, access_token: str) -> None:
         if not access_token:
             return
-        with self._lock:
+        with self._account_lock():
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -1287,10 +1726,10 @@ class AccountService:
     def get_account(self, access_token: str) -> dict | None:
         if not access_token:
             return None
-        with self._lock:
+        with self._account_lock():
             access_token = self._resolve_access_token_locked(access_token)
             account = self._accounts.get(access_token)
-            return dict(account) if account else None
+            return self._image_quota_view(account) if account else None
 
     def list_accounts(self) -> list[dict]:
         """返回所有账号的副本，并为每个账号附加当前图片在途数 image_inflight。
@@ -1298,10 +1737,10 @@ class AccountService:
         image_inflight 为内存态并发计数(账号正在生成、尚未结束的图片数)。号池空闲时
         若某账号该值持续 > 0，说明其并发槽位泄漏、已被静默排除出调度，可借此在 UI 上诊断。
         """
-        with self._lock:
+        with self._account_lock():
             result = []
             for item in self._accounts.values():
-                account = dict(item)
+                account = self._image_quota_view(item)
                 token = account.get("access_token") or ""
                 account["image_inflight"] = int(self._image_inflight.get(token, 0))
                 account["account_ref"] = account["management_id"]
@@ -1311,7 +1750,7 @@ class AccountService:
                 account["image_cleanup_enabled"] = account.get("image_cleanup_enabled") is True
                 limit = active_image_limit(account)
                 phase = str(limit.get("state") or "") if limit else ""
-                if phase == "cooldown" and time.time() >= float(limit.get("restore_at") or 0):
+                if phase == "cooldown" and time.time() >= float(limit.get("restore_at") or limit.get("next_check_at") or float("inf")):
                     phase = "awaiting_check"
                 account["image_limit_state"] = phase
                 account["image_limit_reason"] = str(limit.get("reason") or "") if limit else ""
@@ -1322,7 +1761,7 @@ class AccountService:
             return result
 
     def list_limited_tokens(self) -> list[str]:
-        with self._lock:
+        with self._account_lock():
             return [
                 token
                 for item in self._accounts.values()
@@ -1331,7 +1770,7 @@ class AccountService:
             ]
 
     def list_normal_tokens(self) -> list[str]:
-        with self._lock:
+        with self._account_lock():
             return [
                 token
                 for item in self._accounts.values()
@@ -1473,7 +1912,7 @@ class AccountService:
         if not deduped:
             return {"added": 0, "skipped": 0, "items": self.list_accounts()}
 
-        with self._lock:
+        with self._account_lock():
             # 先校验全部来源绑定，避免错误账号身份在部分写入后才被发现。
             for payload in deduped.values():
                 binding = self._sub2api_binding(payload)
@@ -1515,6 +1954,7 @@ class AccountService:
                             continue
                         self._accounts.pop(previous_token)
                         self._token_aliases[previous_token] = access_token
+                        self._image_untracked_slots[access_token] = self._image_untracked_slots.get(access_token, 0) + self._image_untracked_slots.pop(previous_token, 0)
                         inflight = self._image_inflight.pop(previous_token, 0)
                         if inflight:
                             self._image_inflight[access_token] = self._image_inflight.get(access_token, 0) + inflight
@@ -1528,7 +1968,7 @@ class AccountService:
                     current = {"created_at": self._now()}
                 else:
                     skipped += 1
-                incoming = dict(payload)
+                incoming = {k:v for k,v in payload.items() if k != "management_id" and not k.startswith(("image_priority", "image_quota_"))}
                 if self.is_sub2api_managed(incoming):
                     for key in ("management_id", "success", "fail", "proxy", "image_cleanup_enabled", "quota"):
                         if key in current:
@@ -1567,7 +2007,7 @@ class AccountService:
         target_set = set(token for token in tokens if token)
         if not target_set:
             return {"removed": 0, "items": self.list_accounts()}
-        with self._lock:
+        with self._account_lock():
             target_set = {self._resolve_access_token_locked(token) for token in target_set if token}
             removed = sum(self._accounts.pop(token, None) is not None for token in target_set)
             for token in target_set:
@@ -1588,9 +2028,20 @@ class AccountService:
         return {"removed": removed, "items": items}
 
     def update_account(self, access_token: str, updates: dict, quiet: bool = False, *, remote: bool = False) -> dict | None:
+        updates = dict(updates)
+        if remote:
+            updates = {k:v for k,v in updates.items() if not k.startswith(("image_priority", "image_quota_")) and k not in {"image_limit", "image_limit_events"}}
+        else:
+            if "image_priority" in updates:
+                value = updates["image_priority"]
+                if type(value) is not int or not 0 <= value <= 1000000:
+                    raise ValueError("生图优先级必须是0到1000000的整数")
+                updates.setdefault("image_priority_mode", "manual")
+            if "image_priority_mode" in updates and updates["image_priority_mode"] not in ("auto", "manual"):
+                raise ValueError("无效的生图优先级模式")
         if not access_token:
             return None
-        with self._lock:
+        with self._account_lock():
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -1600,25 +2051,39 @@ class AccountService:
             account = self._normalize_account({**current, **updates, "access_token": access_token})
             if account is None:
                 return None
+            limit = active_image_limit(account)
+            probe = self._image_probe_leases.get(access_token)
+            if (limit and limit.get("state") == "probing"
+                    and not (probe and probe[0] == limit.get("event_id"))
+                    and not self._image_inflight.get(access_token, 0)):
+                # 历史异常结算可能已经释放验证槽却遗留probing；资料恢复不能让它永久卡住。
+                # 这里只修复无owner且无在途的验证，仍保留异常/禁用与再次验证前的退避。
+                account["image_limit"] = {**limit, "state": "awaiting_check",
+                    "next_check_at": max(float(limit.get("next_check_at") or 0), time.time()+CHECK_RETRY)}
             if account.get("status") == "限流" and config.auto_remove_rate_limited_accounts and not account.get("image_limit") and not self.is_sub2api_managed(account):
                 self._accounts.pop(access_token, None)
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 return None
+            if not active_image_limit(account):
+                budget = self._observe_image_budget(account, remaining=int(account.get("quota") or 0) if "quota" in updates or "limits_progress" in updates else None)
+                account["quota"] = budget["available"] + budget["reserved"] + budget["uncertain"]
+                self._align_image_budget_status(account, budget)
             self._accounts[access_token] = account
             self._save_accounts()
             if not quiet:
                 log_service.add(LOG_TYPE_ACCOUNT, "更新账号",
                                 {"token": anonymize_token(access_token), "status": account.get("status")})
-            return dict(account)
+            return self._image_quota_view(account)
         return None
 
     def _record_refresh_success(self, access_token: str) -> None:
-        with self._lock:
+        with self._account_lock():
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
                 return
+            self._image_refresh_times[current["management_id"]] = time.monotonic()
             next_item = dict(current)
             next_item["invalid_count"] = 0
             next_item["last_invalid_at"] = None
@@ -1650,7 +2115,7 @@ class AccountService:
         defer_invalid_removal: bool = True,
     ) -> bool:
         now = datetime.now(timezone.utc)
-        with self._lock:
+        with self._account_lock():
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -1674,27 +2139,51 @@ class AccountService:
                 return False
         return True
 
-    def mark_image_result(self, access_token: str, success: bool) -> dict | None:
+    def mark_image_result(self, access_token: str, success: bool, *, generation_id: str | None = None, not_consumed: bool = False) -> dict | None:
         if not access_token:
             return None
         with self._image_slot_condition:
             access_token = self._resolve_access_token_locked(access_token)
+            current = self._accounts.get(access_token)
+            current_limit = active_image_limit(current)
+            current_probe = self._image_probe_leases.get(access_token)
+            verified_probe = bool(success and current and current.get("status") not in {"禁用", "异常"}
+                and current_limit and current_limit.get("state") == "probing"
+                and current_probe == (current_limit.get("event_id"), generation_id))
+            settlement = self._image_probe_settlement(current, current_limit) if verified_probe else {}
+            if generation_id:
+                if not self._image_ledger.finish(generation_id, success=success, not_consumed=not_consumed, **settlement):
+                    current = self._accounts.get(access_token)
+                    return self._image_quota_view(current) if current else None
+            else:
+                self._image_untracked_slots[access_token] = max(0, self._image_untracked_slots.get(access_token, 0)-1)
             inflight = self._image_inflight.get(access_token, 0)
             if inflight <= 1:
                 self._image_inflight.pop(access_token, None)
             else:
                 self._image_inflight[access_token] = inflight - 1
-            lease = self._image_probe_leases.pop(access_token, None)
+            lease = self._image_probe_leases.get(access_token)
+            if lease and lease[1] == generation_id:
+                self._image_probe_leases.pop(access_token, None)
+            else:
+                lease = None
             current = self._accounts.get(access_token)
             if current is None:
                 self._image_slot_condition.notify_all()
+                self._image_slot_wake.set()
                 return None
             next_item = dict(current)
             limit = active_image_limit(current)
-            if limit and limit.get("state") == "probing" and lease == limit.get("event_id"):
-                if success:
+            own_probe = bool(limit and limit.get("state") == "probing" and lease and lease[0] == limit.get("event_id"))
+            # 所有权结算与账号可用性分开：异常/禁用也须结束本轮验证，但不能借成功撤销停用。
+            unavailable = current.get("status") in {"禁用", "异常"}
+            preserve_status = unavailable or current.get("status") == "限流" and not own_probe
+            if own_probe:
+                if success and not unavailable:
                     next_item["image_limit"] = {**limit, "state": "normal", "verified_at": time.time()}
-                    next_item["quota"] = max(1, int(limit.get("reported_quota") or 1))
+                    recovered = self._image_ledger.view(current["management_id"])
+                    # 后面通用成功计数还会减一次原始quota，最终再以账本余额对齐。
+                    next_item["quota"] = recovered["available"] + recovered["reserved"] + recovered["uncertain"] + 1
                     if next_item.get("status") != "禁用":
                         next_item["status"] = "正常"
                     next_item["restore_at"] = None
@@ -1704,10 +2193,10 @@ class AccountService:
             if success:
                 next_item["success"] = int(next_item.get("success") or 0) + 1
                 next_item["quota"] = max(0, int(next_item.get("quota") or 0) - 1)
-                if next_item["quota"] == 0 and next_item.get("status") != "禁用":
+                if next_item["quota"] == 0 and next_item.get("status") not in {"禁用", "异常"}:
                     next_item["status"] = "限流"
                     next_item["restore_at"] = next_item.get("restore_at") or None
-                elif next_item.get("status") == "限流":
+                elif next_item.get("status") == "限流" and not preserve_status:
                     next_item["status"] = "正常"
             else:
                 next_item["fail"] = int(next_item.get("fail") or 0) + 1
@@ -1719,30 +2208,43 @@ class AccountService:
                 self._save_accounts()
                 log_service.add(LOG_TYPE_ACCOUNT, "自动移除限流账号", {"token": anonymize_token(access_token)})
                 self._image_slot_condition.notify_all()
+                self._image_slot_wake.set()
                 return None
+            if generation_id:
+                budget = self._image_ledger.view(account["management_id"])
+                if budget and not active_image_limit(account):
+                    account["quota"] = budget["available"] + budget["reserved"] + budget["uncertain"]
+                    if account.get("status") not in {"禁用", "异常"} and not preserve_status:
+                        account["status"] = "正常" if (budget["available"] if own_probe else account["quota"]) else "限流"
+            else:
+                if success:
+                    self._image_ledger.consume_untracked(account["management_id"])
+                self._observe_image_budget(account, remaining=int(account.get("quota") or 0))
+            self._align_image_budget_status(account, self._image_ledger.view(account["management_id"]))
             self._accounts[access_token] = account
             self._save_accounts()
             self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
             return dict(account)
         return None
 
-    def _owns_image_probe(self, access_token: str) -> bool:
-        with self._lock:
+    def _owns_image_probe(self, access_token: str, generation_id: str | None = None) -> bool:
+        with self._account_lock():
             token = self._resolve_access_token_locked(access_token)
             account = self._accounts.get(token)
             limit = active_image_limit(account)
             return bool(account and account.get("status") != "禁用" and limit and limit.get("state") == "probing"
-                        and self._image_probe_leases.get(token) == limit.get("event_id"))
+                        and self._image_probe_leases.get(token) == (limit.get("event_id"), generation_id))
 
-    def bind_image_probe_conversation(self, access_token: str, conversation_id: str) -> bool:
+    def bind_image_probe_conversation(self, access_token: str, conversation_id: str, *, generation_id: str | None = None) -> bool:
         if not isinstance(conversation_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", conversation_id):
             return False
-        with self._lock:
+        with self._account_lock():
             token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(token)
             limit = active_image_limit(current)
             if (not limit or limit.get("state") != "probing"
-                    or self._image_probe_leases.get(token) != limit.get("event_id")):
+                    or self._image_probe_leases.get(token) != (limit.get("event_id"), generation_id)):
                 return False
             self._accounts[token] = {**current, "image_limit": {**limit, "probe_conversation_id": conversation_id}}
             self._save_accounts()
@@ -1754,15 +2256,18 @@ class AccountService:
             token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(token)
             limit = active_image_limit(current)
-            if (not limit or limit.get("state") not in {"awaiting_check", "probe_ready"}
+            if (not limit or current.get("status") in {"禁用", "异常"}
+                    or limit.get("state") not in {"awaiting_check", "probe_ready"}
                     or not conversation_id or limit.get("probe_conversation_id") != conversation_id):
                 return False
-            quota = max(0, int(limit.get("reported_quota") or 0)-1)
-            status = "禁用" if current.get("status") == "禁用" else "正常" if quota else "限流"
+            budget = self._image_ledger.view(current["management_id"])
+            quota = budget["available"] + budget["reserved"] + budget["uncertain"]
+            status = current["status"] if current.get("status") in {"禁用", "异常"} else "正常" if budget["available"] else "限流"
             self._accounts[token] = self._normalize_account({**current, "quota": quota, "status": status,
                 "restore_at": None, "image_limit": {**limit, "state": "normal", "verified_at": time.time()}})
             self._save_accounts()
             self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
             return True
 
     def mark_image_quota_limit(self, access_token: str, evidence) -> dict:
@@ -1783,71 +2288,62 @@ class AccountService:
                         return dict(previous)
             history[record["event_id"]] = dict(record)
             history = dict(list(history.items())[-32:])
-            limit = {**record, "state": "cooldown", "reported_quota": 0, "next_check_at": record["restore_at"]}
+            previous = active_image_limit(current)
+            if previous and float(previous.get("restore_at") or 0) > float(record.get("restore_at") or 0):
+                record = {**record, "restore_at": previous["restore_at"], "time_source": previous.get("time_source", "structured_absolute")}
+            next_check = record.get("restore_at") if record.get("restore_at") is not None else record.get("next_check_at") or time.time()+CHECK_RETRY
+            limit = {**record, "state": "cooldown", "recovery_budget": self._image_recovery_balance(current),
+                     "next_check_at": next_check}
             self._accounts[token] = self._normalize_account({**current, "image_limit": limit, "image_limit_events": history})
             self._save_accounts()
             self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
+            self.image_limit_wake.set()
         log_service.add(LOG_TYPE_ACCOUNT, "检测到图像限额，账号进入冷却", {
             "reason": record["reason"], "conversation_id": record["conversation_id"],
             "occurred_at": self._timestamp_to_iso(record["occurred_at"]), "restore_at": self._timestamp_to_iso(record["restore_at"])})
         return record
 
-    def _refresh_image_limit(self, access_token: str) -> dict:
-        """初始化额度只用于开放一次业务验证，绝不能直接解除明确限额。"""
+    def list_due_image_limits(self, now: float | None = None) -> list[str]:
+        now = time.time() if now is None else now
+        with self._account_lock():
+            return [token for token, account in self._accounts.items()
+                    if account.get("status") not in {"禁用", "异常"}
+                    and (limit := active_image_limit(account))
+                    and limit.get("state") in {"cooldown", "awaiting_check"}
+                    and max(float(limit.get("restore_at") or 0), float(limit.get("next_check_at") or 0)) <= now]
+
+    def image_limit_check_delay(self) -> float:
         now = time.time()
-        with self._lock:
+        with self._account_lock():
+            due = [max(float(limit.get("restore_at") or 0), float(limit.get("next_check_at") or 0))
+                   for account in self._accounts.values() if account.get("status") not in {"禁用", "异常"}
+                   and (limit := active_image_limit(account)) and limit.get("state") in {"cooldown", "awaiting_check"}]
+        return max(0.2, min(30.0, min(due)-now)) if due else 30.0
+
+    def _refresh_image_limit(self, access_token: str) -> dict:
+        """冷却到期仅开放一次真实业务验证，不查询不可靠的初始化额度。"""
+        now = time.time()
+        with self._account_lock():
             token = self._resolve_access_token_locked(access_token)
-            current = self._accounts[token]
-            limit = active_image_limit(current)
-            if (not limit or current.get("status") == "禁用" or limit.get("state") == "probing"
-                    or now < float(limit.get("restore_at") or 0) or now < float(limit.get("next_check_at") or 0)):
-                return dict(current)
-            event_id = limit.get("event_id")
-            self._accounts[token] = self._normalize_account({**current, "image_limit": {
-                **limit, "state": "awaiting_check", "next_check_at": now+CHECK_RETRY}})
-            self._save_accounts()
-        from services.openai_backend_api import OpenAIBackendAPI
-        backend = None
-        try:
-            backend = OpenAIBackendAPI(access_token=token)
-            result = backend.get_user_info()
-            if not isinstance(result, dict):
-                raise RuntimeError("invalid quota verification response")
-        except Exception as exc:
-            with self._lock:
-                current = self._accounts.get(self._resolve_access_token_locked(token))
-                limit = active_image_limit(current)
-                if limit and limit.get("event_id") == event_id and limit.get("state") != "probing":
-                    self._accounts[self._resolve_access_token_locked(token)] = self._normalize_account({**current, "image_limit": {
-                        **limit, "state": "awaiting_check", "next_check_at": time.time()+CHECK_RETRY,
-                        "last_checked_at": time.time(), "check_error": type(exc).__name__}})
-                    self._save_accounts()
-            raise
-        finally:
-            if backend is not None:
-                backend.close()
-        remaining = 0
-        for item in result.get("limits_progress") or []:
-            if isinstance(item, dict) and item.get("feature_name") == "image_gen":
-                value = item.get("remaining")
-                if isinstance(value, int) and not isinstance(value, bool):
-                    remaining = max(0, value)
-                break
-        with self._image_slot_condition:
-            token = self._resolve_access_token_locked(token)
             current = self._accounts.get(token)
             limit = active_image_limit(current)
-            # 网络请求期间可能产生新限额、被人工禁用或已有验证，旧查询不能覆盖这些决策。
-            if (not limit or limit.get("event_id") != event_id or limit.get("state") == "probing"
-                    or current.get("status") == "禁用"):
+            if (not limit or current.get("status") in {"禁用", "异常"}
+                    or limit.get("state") in {"probing", "probe_ready"}
+                    or now < float(limit.get("restore_at") or 0)
+                    or now < float(limit.get("next_check_at") or 0)):
                 return dict(current) if current else {}
-            next_limit = {**limit, "state": "probe_ready" if remaining else "awaiting_check", "reported_quota": remaining,
-                          "next_check_at": time.time()+CHECK_RETRY, "last_checked_at": time.time(), "check_error": ""}
-            account = self._normalize_account({**current, **result, "image_limit": next_limit,
-                                               "image_limit_events": current.get("image_limit_events", {})})
+            account = self._normalize_account({**current, "image_limit": {
+                **limit, "state": "probe_ready", "probe_ready_at": now,
+                "next_check_at": 0, "check_error": ""}})
             self._accounts[token] = account
-            self._save_accounts()
+            try:
+                self._save_accounts()
+            except Exception:
+                self._accounts[token] = current
+                raise
             self._image_slot_condition.notify_all()
+            self._image_slot_wake.set()
             return dict(account)
 
     def _fetch_firefly_remote_info(
@@ -1932,14 +2428,17 @@ class AccountService:
             updates["status"] = "正常"
         return self.update_account(active_token, updates, quiet=True)
 
+    @_preflight_budget
     def fetch_remote_info(
         self,
         access_token: str,
         event: str = "fetch_remote_info",
         defer_invalid_removal: bool = True,
+        request_deadline: float | None = None,
     ) -> dict[str, Any] | None:
         if not access_token:
             raise ValueError("access_token is required")
+        self._preflight_timeout(request_deadline)
 
         _, existing_account = self._get_account_for_token(access_token)
         if existing_account and existing_account.get("status") == "禁用":
@@ -1947,21 +2446,27 @@ class AccountService:
         if self._is_firefly_account(existing_account):
             return self._fetch_firefly_remote_info(access_token, event, defer_invalid_removal)
 
-        active_token = self.refresh_access_token(access_token, event=f"{event}:preflight") or access_token
+        options = {"request_deadline": request_deadline} if request_deadline is not None else {}
+        active_token = self.refresh_access_token(access_token, event=f"{event}:preflight", **options) or access_token
+        self._preflight_timeout(request_deadline)
         if active_image_limit(self.get_account(active_token)):
             return self._refresh_image_limit(active_token)
         try:
             from services.openai_backend_api import InvalidAccessTokenError, OpenAIBackendAPI
             backend = OpenAIBackendAPI(active_token)
+            backend._profile_deadline = request_deadline
             try:
                 result = backend.get_user_info()
             finally:
                 backend.close()
         except InvalidAccessTokenError as exc:
-            refreshed_token = self.refresh_access_token(active_token, force=True, event=f"{event}:invalid_access_token")
+            self._preflight_timeout(request_deadline)
+            refreshed_token = self.refresh_access_token(active_token, force=True, event=f"{event}:invalid_access_token", **options)
+            self._preflight_timeout(request_deadline)
             if refreshed_token and refreshed_token != active_token:
                 try:
                     backend = OpenAIBackendAPI(refreshed_token)
+                    backend._profile_deadline = request_deadline
                     try:
                         result = backend.get_user_info()
                     finally:
@@ -1985,6 +2490,7 @@ class AccountService:
                 ):
                     self.remove_invalid_token(active_token, event)
                 raise
+        self._preflight_timeout(request_deadline)
         self._record_refresh_success(active_token)
         return self.update_account(active_token, result, remote=True)
 
@@ -2238,7 +2744,7 @@ class AccountService:
 
     def build_export_items(self, access_tokens: list[str] | None = None) -> list[dict[str, str]]:
         target_tokens = set(token for token in (access_tokens or []) if token)
-        with self._lock:
+        with self._account_lock():
             accounts = [
                 dict(item)
                 for item in self._accounts.values()
@@ -2306,7 +2812,7 @@ class AccountService:
         return items
 
     def get_stats(self) -> dict:
-        with self._lock:
+        with self._account_lock():
             items = list(self._accounts.values())
         total = len(items)
         active = sum(1 for a in items if a.get("status") == "正常")
@@ -2342,4 +2848,4 @@ class AccountService:
         }
 
 
-account_service = AccountService(config.get_storage_backend())
+account_service = AccountService(config.get_storage_backend(), image_ledger=ImageQuotaLedger(DATA_DIR / "image_quota.sqlite3"))

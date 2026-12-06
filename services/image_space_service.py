@@ -51,6 +51,9 @@ def account_label(account: dict) -> str:
 
 
 class ImageSpaceClient:
+    # 上游文件名可能有数千字符；完整保留以匹配删除快照，同时限制异常大值。
+    MAX_FILE_NAME_LENGTH = 64 * 1024
+
     def __init__(self, account: dict):
         token = account["access_token"]
         claim = account_service._decode_jwt_payload(token).get("https://api.openai.com/auth", {})
@@ -128,11 +131,12 @@ class ImageSpaceClient:
                     raise ImageSpaceError("图片条目格式异常，已停止操作")
                 if row.get("trashed_at"):
                     continue
+                file_name = row.get("file_name")
                 item = {
                     "library_file_id": row.get("id") or row.get("library_file_id"),
                     "file_id": row.get("file_id"),
                     "parent_directory_id": row.get("directory_id") or row.get("parent_directory_id") or "",
-                    "file_name": row.get("file_name") or "",
+                    "file_name": "" if file_name is None else file_name,
                     "created_at": image_created_at(row),
                 }
                 for key in ("library_file_id", "file_id", "parent_directory_id"):
@@ -141,7 +145,8 @@ class ImageSpaceClient:
                         continue
                     if not isinstance(value, str) or not SAFE_ID.fullmatch(value):
                         raise ImageSpaceError("图片标识格式异常，已停止操作")
-                if not isinstance(item["file_name"], str) or len(item["file_name"]) > 1024:
+                if (not isinstance(item["file_name"], str)
+                        or len(item["file_name"]) > self.MAX_FILE_NAME_LENGTH):
                     raise ImageSpaceError("图片文件名格式异常，已停止操作")
                 items[item["library_file_id"]] = item
             if len(items) > 20000:
@@ -158,6 +163,31 @@ class ImageSpaceClient:
 
 
 def clear_snapshot(client, snapshot: dict, update, sleep=time.sleep):
+    def conflict_only_failure(rows, batch_ids):
+        # 顶层失败可能只是汇总了 409；必须完整核对逐项结果，不能掩盖其他错误。
+        if not isinstance(rows, list) or len(rows) != len(batch_ids):
+            return False
+        seen = set()
+        has_conflict = False
+        for row in rows:
+            if not isinstance(row, dict):
+                return False
+            key = row.get("library_file_id")
+            if not isinstance(key, str) or key not in batch_ids or key in seen:
+                return False
+            code = row.get("status_code")
+            success = row.get("success")
+            if type(code) is not int or (success is not None and type(success) is not bool):
+                return False
+            if code == 409:
+                if success is True:
+                    return False
+                has_conflict = True
+            elif not 200 <= code < 300 or success is False:
+                return False
+            seen.add(key)
+        return has_conflict and seen == batch_ids
+
     remaining = dict(snapshot)
     attempts = Counter()
     accepted = set()
@@ -173,8 +203,11 @@ def clear_snapshot(client, snapshot: dict, update, sleep=time.sleep):
             failure = None
             if isinstance(rows, list):
                 for row in rows:
-                    if isinstance(row, dict) and row.get("library_file_id") in batch_ids:
+                    if (isinstance(row, dict) and isinstance(row.get("library_file_id"), str)
+                            and row["library_file_id"] in batch_ids):
                         code = row.get("status_code")
+                        if type(code) is int and code == 409:
+                            continue
                         if isinstance(code, int) and code >= 400 and code != 409:
                             failure = f"上游文件删除失败（HTTP {code}），已停止当前账号"
                         elif row.get("success") is False and code != 409:
@@ -183,7 +216,7 @@ def clear_snapshot(client, snapshot: dict, update, sleep=time.sleep):
                             accepted.add(row["library_file_id"])
             elif response.get("success") is True:
                 accepted.update(batch_ids)
-            if response.get("success") is False:
+            if response.get("success") is False and not conflict_only_failure(rows, batch_ids):
                 failure = failure or "上游批量删除失败，已停止当前账号"
             attempts.update(batch_ids)
             update(attempted=len(attempts), accepted=len(accepted))

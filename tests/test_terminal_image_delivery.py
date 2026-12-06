@@ -108,10 +108,9 @@ class TerminalImageDeliveryTests(unittest.TestCase):
         doc["id"] = "other"
         self.assertIsNone(select(doc))
 
-    def test_rejects_nonterminal_or_nonempty_final(self):
+    def test_rejects_nonterminal_or_ambiguous_final(self):
         mutations = [{"status": "in_progress"}, {"end_turn": False}, {"channel": "analysis"},
-                     {"recipient": "python"}, {"content": {"content_type": "text", "parts": ["Done"]}},
-                     {"content": {"content_type": "multimodal_text", "parts": [""]}},
+                     {"recipient": "python"}, {"content": {"content_type": "text", "parts": ["请选择第一张或第二张"]}},
                      {"metadata": {"error": "failed"}}, {"metadata": {"interrupted": True}},
                      {"metadata": {"is_complete": False}}, {"metadata": {"finish_details": {"type": "error"}}}]
         for mutation in mutations:
@@ -120,12 +119,27 @@ class TerminalImageDeliveryTests(unittest.TestCase):
                 doc["messages"][-1].update(mutation)
                 self.assertIsNone(select(doc))
 
+    def test_empty_multimodal_final_uses_current_turn_generated_artifact(self):
+        doc = native_document()
+        doc["messages"][-1]["content"] = {"content_type": "multimodal_text", "parts": [""]}
+        selected = select(doc)
+        self.assertIsNotNone(selected)
+        self.assertEqual(("native_image", "image-1"), (selected.kind, selected.message_id))
+
+    def test_completed_explanation_or_system_message_before_final_is_not_new_tool_work(self):
+        for later in (message("new-comment", "assistant", {"content_type": "text", "parts": ["working"]}),
+                      message("new-system", "system", {"content_type": "text", "parts": [""]})):
+            with self.subTest(later=later["id"]):
+                doc = native_document()
+                doc["messages"].insert(-1, later)
+                selected = select(doc)
+                self.assertIsNotNone(selected)
+                self.assertEqual(("native_image", "image-1"), (selected.kind, selected.message_id))
+
     def test_rejects_new_work_after_candidate(self):
         work = [message("new-call", "assistant", {"content_type": "code", "text": "work()"}, recipient="python"),
-                message("new-comment", "assistant", {"content_type": "text", "parts": ["working"]}),
                 message("unknown-tool", "tool", {"content_type": "text", "parts": ["ok"]},
                         author={"role": "tool", "name": "other"}),
-                message("new-system", "system", {"content_type": "text", "parts": [""]}),
                 message("incomplete-thought", "assistant", {"content_type": "thoughts"}, status="in_progress")]
         for later in work:
             with self.subTest(later=later["id"]):

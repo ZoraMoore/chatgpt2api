@@ -81,7 +81,13 @@ class EgressTimezoneCache:
         self._refresh_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="timezone-refresh")
         self._probe_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="timezone-probe")
 
-    def resolve(self, proxy_url: str = "", impersonate: str = "chrome110") -> EgressTimezone:
+    def resolve(self, proxy_url: str = "", impersonate: str = "chrome110", *,
+                request_deadline: float | None = None) -> EgressTimezone:
+        if request_deadline is not None:
+            if type(request_deadline) not in (int, float) or not math.isfinite(request_deadline):
+                raise ValueError("invalid timezone request deadline")
+            if request_deadline <= time.monotonic():
+                raise TimeoutError("timezone request deadline exceeded")
         if not isinstance(proxy_url, str) or len(proxy_url) > 8192:
             return EgressTimezone()
         key = hashlib.sha256((proxy_url or "direct").encode()).hexdigest()
@@ -98,9 +104,10 @@ class EgressTimezoneCache:
                 if len(self._retry_at) >= MAX_ENTRIES:
                     self._retry_at.pop(min(self._retry_at, key=self._retry_at.get))
                 self._retry_at[key] = now + FAILURE_BACKOFF
-                future = self._refresh_pool.submit(
-                    self._refresh, key, proxy_url, impersonate, time.monotonic() + DETECT_TIMEOUT,
-                )
+                deadline = time.monotonic() + DETECT_TIMEOUT
+                if request_deadline is not None:
+                    deadline = min(deadline, request_deadline)
+                future = self._refresh_pool.submit(self._refresh, key, proxy_url, impersonate, deadline)
                 self._flights[key] = future
                 future.add_done_callback(lambda done, route=key: self._finish(route, done))
             # 已有可用缓存时立即使用，过期校准在后台完成；一次调用固定一个时区。
@@ -108,7 +115,11 @@ class EgressTimezoneCache:
                 return cached
         if future is not None:
             try:
-                return future.result(timeout=DETECT_TIMEOUT + 0.1) or EgressTimezone()
+                # 首次时区探测也计入预检期限；复用已有探测不能延长当前调用的等待。
+                wait = DETECT_TIMEOUT + 0.1
+                if request_deadline is not None:
+                    wait = min(wait, max(0.0, request_deadline - time.monotonic()))
+                return future.result(timeout=wait) or EgressTimezone()
             except Exception:
                 pass
         return EgressTimezone()

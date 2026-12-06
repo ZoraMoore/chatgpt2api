@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from curl_cffi import CurlOpt, requests
@@ -13,9 +14,11 @@ from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 from curl_cffi.requests.exceptions import RequestException, Timeout
 
 from services.protocol.final_image import FinalImageTracker, is_image_generation_failure
+from services.protocol.tool_lifecycle_diagnostics import ToolLifecycleDiagnostics
 from services.protocol.conversation_document import allows_image_terminal_check
 from services.protocol.terminal_image_delivery import _branch, _successful, select_terminal_image_delivery
-from utils.helper import ensure_ok
+from services.image_quota import ImageQuotaExceeded, image_readback_throttle_evidence_from_http, raise_image_quota
+from utils.helper import ensure_ok, UpstreamHTTPError
 from utils.log import logger
 
 
@@ -152,6 +155,13 @@ async def _read_completed_turn(session, backend, submitted_id: str, timeout_secs
                 return None
             if response.status_code != 200:
                 info['reason'] = 'http_status'
+                if response.status_code == 429:
+                    try:
+                        ensure_ok(response, path)
+                    except UpstreamHTTPError as exc:
+                        evidence = image_readback_throttle_evidence_from_http(exc)
+                        if evidence is not None:
+                            raise_image_quota(backend, evidence)
                 return None
             try:
                 document = response.json()
@@ -159,6 +169,11 @@ async def _read_completed_turn(session, backend, submitted_id: str, timeout_secs
                 info['reason'] = 'invalid_json'
                 info['exception_type'] = type(exc).__name__
                 return None
+            lifecycle = getattr(backend, '_image_tool_lifecycle', None)
+            if isinstance(lifecycle, ToolLifecycleDiagnostics):
+                # 在终态门检查前取证，失败快照同样有助于判断调用消失/替换的来源。
+                lifecycle.observe_snapshot(document, source='auxiliary_readback')
+                lifecycle.flush('readback')
             gate = {}
             messages = _completed_messages(document, cid, submitted_id, observed=observed,
                                            required_tool_calls=required_tool_calls, diagnostic=gate)
@@ -193,6 +208,9 @@ def _observe_line(line, backend, state, observed_calls):
     if not line.startswith('data:') or not (value := line[5:].strip()):
         return '', False
     if value == '[DONE]':
+        lifecycle = getattr(backend, '_image_tool_lifecycle', None)
+        if isinstance(lifecycle, ToolLifecycleDiagnostics):
+            lifecycle.observe_stream({'type': 'done'}, source='raw_upstream', conversation_id=state.conversation_id)
         return value, True
     try:
         event = json.loads(value)
@@ -204,6 +222,9 @@ def _observe_line(line, backend, state, observed_calls):
     previous_cid, previous_complete = state.conversation_id, state.stream_complete
     state.update(event)
     message = state.current
+    lifecycle = getattr(backend, '_image_tool_lifecycle', None)
+    if isinstance(lifecycle, ToolLifecycleDiagnostics):
+        lifecycle.observe_stream(event, message, source='raw_upstream', conversation_id=state.conversation_id)
     author = message.get('author') or {}
     recipient = message.get('recipient')
     if author.get('role') == 'assistant' and isinstance(recipient, str) and recipient != 'all':
@@ -231,6 +252,7 @@ async def _stream(backend, payload, headers, timeout_secs):
     state = FinalImageTracker()
     observed_calls = {}
     failure = None
+    readback_limit = None
     recovery_deadline = None
     probe_info = {}
     probe_cid = ''
@@ -257,6 +279,9 @@ async def _stream(backend, payload, headers, timeout_secs):
 
     def mark_interrupted(exc):
         nonlocal failure, recovery_deadline, next_probe
+        if readback_limit is not None:
+            # 主流确已断开，而读取也受限时才结束；不能重放已经提交的生成。
+            raise readback_limit
         if isinstance(exc, asyncio.TimeoutError):
             exc = Timeout('image generation stream deadline exceeded', code=28)
         cid = getattr(backend, 'image_conversation_id', '')
@@ -308,6 +333,8 @@ async def _stream(backend, payload, headers, timeout_secs):
             now = loop.time()
             active_deadline = recovery_deadline if recovery_deadline is not None else deadline
             if now >= active_deadline:
+                if readback_limit is not None:
+                    raise readback_limit
                 if failure is not None:
                     logger.warning({'event': 'image_stream_recovery_exhausted',
                                     'conversation_id': getattr(backend, 'image_conversation_id', ''),
@@ -320,12 +347,14 @@ async def _stream(backend, payload, headers, timeout_secs):
                 active_deadline = recovery_deadline
             if iterator is not None and pending is None:
                 pending = asyncio.create_task(anext(iterator))
-            if probe is None and loop.time() >= next_probe:
+            if readback_limit is None and probe is None and loop.time() >= next_probe:
                 attempts += 1
                 probe_info = {}
                 probe_cid = getattr(backend, 'image_conversation_id', '')
                 # 固定本次GET的会话身份，不能在直播切换ID后把旧快照重新贴成新会话。
-                probe_backend = SimpleNamespace(image_conversation_id=probe_cid, base_url=backend.base_url)
+                probe_backend = SimpleNamespace(image_conversation_id=probe_cid, base_url=backend.base_url,
+                                                access_token=getattr(backend, 'access_token', ''),
+                                                _image_tool_lifecycle=getattr(backend, '_image_tool_lifecycle', None))
                 probe = asyncio.create_task(_read_completed_turn(
                     session, probe_backend, submitted_id,
                     min(IMAGE_STREAM_FINAL_RECOVERY_SECS, max(0.001, active_deadline - loop.time())),
@@ -349,12 +378,16 @@ async def _stream(backend, payload, headers, timeout_secs):
                     line = task.result()
                 except StopAsyncIteration:
                     iterator = None
+                    if readback_limit is not None:
+                        raise readback_limit
                     if end_without_result():
                         return
                     mark_interrupted(RequestException('image generation stream ended before its final result', code=18))
                     break
                 except (RequestException, asyncio.TimeoutError) as exc:
                     iterator = None
+                    if readback_limit is not None:
+                        raise readback_limit
                     if end_without_result():
                         return
                     mark_interrupted(exc)
@@ -369,7 +402,7 @@ async def _stream(backend, payload, headers, timeout_secs):
                                      'conversation_id': state.conversation_id, 'recovery_attempts': attempts})
                         yield '[DONE]'
                         return
-                if progress and probe is None:
+                if progress and probe is None and readback_limit is None:
                     next_probe = min(loop.time() + IMAGE_STREAM_IDLE_SECS,
                                      last_probe_at + IMAGE_STREAM_MAX_PROBE_INTERVAL_SECS)
                 if iterator is not None:
@@ -378,7 +411,22 @@ async def _stream(backend, payload, headers, timeout_secs):
             if pending is not None and pending.done():
                 continue
             if probe is not None and probe.done():
-                messages = probe.result()
+                try:
+                    messages = probe.result()
+                except ImageQuotaExceeded as exc:
+                    if exc.record.get('source') != 'upstream_http_conversation_throttle':
+                        raise
+                    # 读接口429已登记账号冷却；当前生成已提交，继续接收它的SSE结果。
+                    # 本次请求停止后续GET，交付层也不能再次轮询同一受限接口。
+                    readback_limit = exc
+                    backend._image_readback_limit_error = exc
+                    probe = None
+                    next_probe = float('inf')
+                    if iterator is None or failure is not None:
+                        raise
+                    logger.warning({'event': 'image_readback_throttled_stream_continues',
+                                    'conversation_id': probe_cid, 'http_status': 429})
+                    continue
                 probe = None
                 last_probe_at = loop.time()
                 next_probe = last_probe_at + IMAGE_STREAM_RECOVERY_INTERVAL_SECS
@@ -418,6 +466,33 @@ async def _stream(backend, payload, headers, timeout_secs):
             await iterator.aclose()
 
 
+def _close_image_stream_loop(loop, stream):
+    def close():
+        try:
+            try:
+                loop.run_until_complete(stream.aclose())
+            finally:
+                # 此循环仅归本次图片任务所有；取消时也必须回收尚未完成的读取协程。
+                tasks = list(asyncio.all_tasks(loop))
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        close()
+    else:
+        # 外部 close 或 GC 可能发生在另一个运行中循环的线程；仍在独占循环上收尾，
+        # 但不能在该线程嵌套 run_until_complete。等待收尾完成，并向调用方保留异常。
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='image-stream-cleanup') as worker:
+            worker.submit(close).result()
+
+
 def stream_image_generation(backend, payload, headers, timeout_secs):
     if (isinstance(timeout_secs, bool) or not isinstance(timeout_secs, (int, float))
             or not math.isfinite(timeout_secs) or timeout_secs <= 0):
@@ -437,14 +512,4 @@ def stream_image_generation(backend, payload, headers, timeout_secs):
                 return
             yield value
     finally:
-        try:
-            loop.run_until_complete(stream.aclose())
-        finally:
-            # 此循环仅归本次图片任务所有；取消时也必须回收尚未完成的读取协程。
-            tasks = list(asyncio.all_tasks(loop))
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.close()
+        _close_image_stream_loop(loop, stream)

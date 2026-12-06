@@ -22,13 +22,13 @@
   const rows = () => selectedRefs.map(id => state.items.find(item => item.id === id)).filter(Boolean);
   function quotaDescription(item) {
     if (!item.quota_state) return '';
-    const stages = {cooldown:'冷却等待',awaiting_check:'到期待复查',probe_ready:'等待业务验证',probing:'业务验证中'};
+    const stages = {cooldown:'冷却等待',awaiting_check:'等待再次验证',probe_ready:'等待业务验证',probing:'业务验证中'};
     let value = '图像限流 · ' + (stages[item.quota_state] || '等待恢复') + '\n原因：' + (item.quota_reason || '上游明确报告图像限额') +
       '\n预计恢复（北京时间）：' + formatTime(item.quota_restore_at);
     if (item.status === '禁用') value += '\n账号已人工禁用，不会自动启用。';
-    else if (item.quota_state === 'probe_ready') value += '\n额度查询已通过，等待下一次正常生图请求验证。';
+    else if (item.quota_state === 'probe_ready') value += '\n冷却已到期，等待单次正常生图请求验证恢复。';
     else if (item.quota_state === 'probing') value += '\n仅当前业务请求可验证恢复，其余请求使用其他账号。';
-    else if (item.quota_state === 'awaiting_check') value += '\n到期不代表已恢复，后台复查后仍需业务验证。';
+    else if (item.quota_state === 'awaiting_check') value += '\n冷却或退避到期后，仅允许一个正常生图请求验证恢复。';
     return value;
   }
   function message(value) { text(status, value); }

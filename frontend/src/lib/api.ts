@@ -42,6 +42,15 @@ export type Account = {
   source_type?: string | null;
   status: AccountStatus;
   quota: number;
+  image_priority: number;
+  image_priority_mode: "auto" | "manual";
+  image_quota_cap: number | null;
+  image_quota_used: number | null;
+  image_quota_reserved: number;
+  image_quota_uncertain: number;
+  image_quota_available: number;
+  image_quota_baseline: "known" | "unknown";
+  image_quota_reset_at: string | null;
   email?: string | null;
   user_id?: string | null;
   limits_progress?: Array<{
@@ -493,6 +502,8 @@ export async function updateAccount(
     type?: AccountType;
     status?: AccountStatus;
     quota?: number;
+    image_priority?: number;
+    image_priority_mode?: "auto" | "manual";
     proxy?: string;
     /** 代理池条目 id，必须是池里已存在的代理 */
     proxy_id?: string;

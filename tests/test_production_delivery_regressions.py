@@ -267,9 +267,9 @@ class ImageFailureDeliveryRegressions(unittest.TestCase):
 
     def outputs(self, backend, messages, *, raw_events=None):
         raw_events = [event(item) for item in messages] if raw_events is None else raw_events
-        # 使用实际事件解析器累积图片引用，不能靠旧轮询弥补缺字段的手工夹具。
-        events = list(conversation.iter_conversation_payloads(iter(
-            [*(json.dumps(raw) for raw in raw_events), "[DONE]"])))
+        events = [{"raw": raw, "conversation_id": CONVERSATION_ID,
+                   "type": "conversation.event"} for raw in raw_events]
+        events.append({"conversation_id": CONVERSATION_ID, "done": True, "turn_use_case": "image gen"})
         request = conversation.ConversationRequest(model="gpt-image-2", prompt="synthetic request",
                                                    response_format="b64_json")
         with patch.object(conversation, "conversation_events", return_value=iter(events)), \

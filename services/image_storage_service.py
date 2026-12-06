@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -19,6 +21,8 @@ from services.config import DATA_DIR, config
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
 IMAGE_INDEX_LOCK = Lock()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+DELIVERY_CACHE_TTL_SECONDS = 3600
+DELIVERY_CACHE_PREFIX = "_delivery/"
 
 
 class ImageStorageError(RuntimeError):
@@ -168,6 +172,56 @@ class ImageStorageService:
     def __init__(self, index_file: Path = IMAGE_INDEX_FILE):
         self.index_file = index_file
         self._index_lock = IMAGE_INDEX_LOCK
+        self.delivery_dir = index_file.parent / "image_delivery"
+
+    @staticmethod
+    def is_temporary(relative_path: str) -> bool:
+        return _safe_relative_path(relative_path).startswith(DELIVERY_CACHE_PREFIX)
+
+    def _delivery_path(self, relative_path: str) -> Path:
+        rel = _safe_relative_path(relative_path)
+        if re.fullmatch(r"_delivery/[a-f0-9]{64}\.png", rel) is None:
+            raise HTTPException(status_code=404, detail="image not found")
+        path = self.delivery_dir / Path(rel).name
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise HTTPException(status_code=404, detail="image not found")
+            if path.stat().st_mtime + DELIVERY_CACHE_TTL_SECONDS <= time.time():
+                path.unlink(missing_ok=True)
+                raise HTTPException(status_code=404, detail="image not found")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="image not found") from exc
+        return path
+
+    def cleanup_temporary_images(self) -> int:
+        if not self.delivery_dir.is_dir():
+            return 0
+        cutoff = time.time() - DELIVERY_CACHE_TTL_SECONDS
+        removed = 0
+        for path in self.delivery_dir.glob("*.png"):
+            if re.fullmatch(r"[a-f0-9]{64}\.png", path.name) is None or path.is_symlink():
+                continue
+            try:
+                if path.is_file() and path.stat().st_mtime <= cutoff:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+            except FileNotFoundError:
+                continue
+        return removed
+
+    def _save_delivery(self, image_data: bytes, base_url: str | None) -> StoredImage:
+        # URL 是交付契约；关闭图库后只保留限时文件，不能让列表扫描或 WebDAV 将其永久收录。
+        self.cleanup_temporary_images()
+        self.delivery_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        name = f"{secrets.token_hex(32)}.png"
+        path = self.delivery_dir / name
+        with path.open("xb") as file:
+            path.chmod(0o600)
+            file.write(image_data)
+        rel = DELIVERY_CACHE_PREFIX + name
+        # 自定义 CDN 只承载托管图库，限时文件必须由当前服务按过期时间校验读取。
+        url = f"{(base_url or config.base_url).rstrip('/')}/images/{rel}"
+        return StoredImage(rel=rel, url=url, storage="temporary", size=len(image_data))
 
     def settings(self) -> dict[str, object]:
         return config.get_image_storage_settings()
@@ -203,6 +257,8 @@ class ImageStorageService:
         return f"{relative_dir.as_posix()}/{filename}"
 
     def save(self, image_data: bytes, base_url: str | None = None) -> StoredImage:
+        if not config.image_management_enabled:
+            return self._save_delivery(image_data, base_url)
         config.cleanup_old_images()
         rel = self.make_relative_path(image_data)
         mode = self.mode()
@@ -245,6 +301,11 @@ class ImageStorageService:
 
     def get_bytes(self, rel: str) -> bytes:
         safe_rel = _safe_relative_path(rel)
+        if self.is_temporary(safe_rel):
+            try:
+                return self._delivery_path(safe_rel).read_bytes()
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="image not found") from exc
         if not _is_image_rel(safe_rel):
             raise HTTPException(status_code=404, detail="image not found")
         path = _local_image_path(safe_rel)
@@ -257,6 +318,12 @@ class ImageStorageService:
 
     def exists(self, rel: str) -> bool:
         safe_rel = _safe_relative_path(rel)
+        if self.is_temporary(safe_rel):
+            try:
+                self._delivery_path(safe_rel)
+                return True
+            except HTTPException:
+                return False
         if not _is_image_rel(safe_rel):
             return False
         if _local_image_path(safe_rel).is_file():
@@ -266,6 +333,8 @@ class ImageStorageService:
 
     def has_local(self, rel: str) -> bool:
         safe_rel = _safe_relative_path(rel)
+        if self.is_temporary(safe_rel):
+            return False
         return _is_image_rel(safe_rel) and _local_image_path(safe_rel).is_file()
 
     def list_items(self, base_url: str, start_date: str = "", end_date: str = "") -> list[dict[str, object]]:

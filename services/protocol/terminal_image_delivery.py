@@ -289,16 +289,27 @@ class _CompletionTextParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts = []
+        self.quote_depth = 0
 
     def handle_data(self, data):
-        self.parts.append(data)
+        if not self.quote_depth:
+            self.parts.append(data)
 
     def handle_starttag(self, tag, attrs):
-        if tag == "br":
+        if tag in {"blockquote", "q", "pre", "code"}:
+            self.quote_depth += 1
+            self.parts.append("\n")
+        elif tag == "br" and not self.quote_depth:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"blockquote", "q", "pre", "code"} and self.quote_depth:
+            self.quote_depth -= 1
             self.parts.append("\n")
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
 
 
 def _display_text(value: str) -> str | None:
@@ -313,37 +324,105 @@ def _display_text(value: str) -> str | None:
     return "".join(parser.parts)
 
 
-def final_delivery_rejected(message: dict, *, completed: bool = False) -> bool:
-    """只检查最终对外回复的明确否定交付，不把用户要求或工具参数当作判定。"""
+def _direct_completion_text(text: str) -> str:
+    """历史拒绝的引用和代码示例不能取代本次交付结论。"""
+    text = re.sub(r"(?ms)^[ \t]*(`{3,}|~{3,})[^\n]*\n.*?^[ \t]*\1[^\n]*(?:\n|$)", "\n", text)
+    text = re.sub(r"(?m)^[ \t]*>[^\n]*(?:\n|$)", "\n", text)
+    text = re.sub(r"`[^`\n]*`", "\n", text)
+    visible = _display_text(text)
+    text = visible if visible is not None else text
+    return re.sub(r'''“[^“”]*”|「[^「」]*」|『[^『』]*』|‘[^‘’]*’|"[^"\n]*"|(?<!\w)'[^'\n]*'(?!\w)''', "\n", text)
+
+
+def _direct_refusal_match(pattern: str, text: str, *, current_context: bool = False) -> bool:
+    for match in re.finditer(pattern, text, re.I):
+        leading = text[max(0, match.start() - 160):match.start()]
+        prefix = re.split(r"[\n。！？；;，,]", leading)[-1][-80:]
+        # “不是无法完成”是在否定拒绝；用户要求和历史转述也不是本次拒绝。
+        if re.search(r"(?:并非|并不是|不是|并不(?:是|会)?|没有说|未曾说|用户(?:说|要求|提示)|原话|引用|示例|例如|比如|此前|之前|曾经|上次|如果|假如|假设|若)[^\n。！？；;，,]{0,80}$", prefix):
+            continue
+        if current_context and not re.search(r"(?:目前|当前|本次|这次|此次|由于)[^\n。！？；;]{0,120}$", leading):
+            continue
+        if re.search(r"(?:没有|并未|不会|不曾|未曾)违反", match.group()):
+            continue
+        return True
+    return False
+
+
+def _final_delivery_rejection_reason(message: dict, *, completed: bool = False) -> str | None:
+    """返回对外终态拒绝原因；completed 仅兼容本轮已确认完成的 final。"""
     if (not isinstance(message, dict) or not isinstance(message.get("author"), dict)
             or message["author"].get("role") != "assistant"
-            or message.get("recipient", "all") != "all" or (not completed and message.get("end_turn") is not True)):
-        return False
+            or message.get("recipient", "all") != "all"
+            or message.get("status") != "finished_successfully"
+            or message.get("channel") not in (None, "final", "commentary")
+            or (message.get("end_turn") is not True
+                and (not completed or message.get("channel") == "commentary"))):
+        return None
     content = message.get("content")
-    if not isinstance(content, dict):
-        return False
+    if not isinstance(content, dict) or content.get("content_type") not in ("text", "multimodal_text"):
+        return None
     parts = content.get("parts", [])
     if not isinstance(parts, list) or any(not isinstance(p, (str, dict)) for p in parts):
-        return False
+        return None
     text = "\n".join(p for p in parts if isinstance(p, str))
     if not isinstance(content.get("text", ""), str) or len(text) + len(content.get("text", "")) > 262144:
-        return True
+        return "quality_rejected"
     text += "\n" + content.get("text", "")
     metadata = message.get("metadata") or {}
     dil = metadata.get("model_dil_v2") if isinstance(metadata, dict) else None
     fallback = dil.get("fallbackMarkdown") if isinstance(dil, dict) else None
     if fallback is not None:
         if not isinstance(fallback, str) or len(text) + len(fallback) > 262144:
-            return True
+            return "quality_rejected"
         text += "\n" + fallback
-    visible = _display_text(text)
-    if visible is not None:
-        # 展示标签可能切开否定词；在放行完成文案前仍须识别明确失败。
-        text += "\n" + visible
+    text = _direct_completion_text(text)
+    # 策略拒绝可能以已结束的 commentary 返回，且不会补齐此前的工具返回。
+    policy_patterns = (
+        r"(?:生成的)?(?:图片|图像)[^\n。]{0,100}违反(?:了)?[^\n。]{0,160}(?:防护限制|内容政策|安全政策)",
+        # 实际终态也会以“该提示可能违反了我们的内容政策”拒绝，不能继续等待未返回的工具。
+        # 提示与违反之间仅接受明确肯定表述，避免把“不违反”和普通政策承诺当成拒绝。
+        r"(?:该|此|本次|这次)(?:提示(?:语|词)?|请求)(?:可能|或许|似乎)?违反(?:了)?"
+        r"(?:我们(?:的)?|相关)?(?:内容政策|安全政策)",
+        # 拒绝后附安全替代选项仍是本轮拒绝，不应被当成可自动确认的新方案。
+        r"(?:它|这(?:个|些)?(?:请求|内容)?|此类(?:请求|内容)|该(?:请求|内容))违反(?:了)?"
+        r"(?:我们(?:的)?|相关)?(?:内容政策|安全政策)",
+    )
+    if any(_direct_refusal_match(pattern, text) for pattern in policy_patterns):
+        return "content_policy_rejected"
+    # 工具可能不再补返回：本轮明确报错且紧邻声明未交付图片时，不能继续等待或交付已有草图。
+    tool_failure_pattern = (
+        r"(?:本次|当前)(?:图片|图像)(?:生成|编辑|处理)工具(?:发生(?:了)?错误|失败)"
+        r"[，,：:\s]*(?:因此|所以|导致)?未能(?:成功)?(?:输出|生成|交付)"
+        r"[^\n。！？；;]{0,80}(?:图片|图像)"
+    )
+    if _direct_refusal_match(tool_failure_pattern, text):
+        return "generation_failed"
     if isinstance(metadata, dict) and (metadata.get("refusal") or metadata.get("is_refusal") is True):
-        return True
+        return "quality_rejected"
+    # “不输出不合格成品”也可能只是质量承诺，必须有本轮实际失败上下文。
+    withholding_patterns = (
+        r"不将[^\n。]{0,100}(?:未达标|不合格|修复痕迹|被重绘)[^\n。]{0,100}作为[^\n。]{0,40}(?:成品|终稿)[^\n。]{0,40}(?:交付|输出)",
+        r"(?:不能|无法|不可)[^\n。]{0,120}作为(?:合格|最终)?(?:成品|图片|图像|终稿)[^\n。]{0,40}(?:输出|交付)",
+        r"不(?:输出|交付)[^\n。]{0,140}(?:不合格|未达标|修复痕迹|被重绘)[^\n。]{0,80}(?:成品|图片|图像|终稿)",
+        r"不将[^\n。]{0,140}作为[^\n。]{0,40}(?:合格|最终)(?:成品|图片|图像|终稿)[^\n。]{0,40}(?:交付|输出)",
+        r"不把[^\n。]{0,140}当作[^\n。]{0,40}合格(?:成品|图片|图像|终稿)[^\n。]{0,40}(?:交付|输出)",
+        r"不(?:输出|交付)[^\n。]{0,100}(?:失真|有瑕疵)[^\n。]{0,80}(?:成品|图片|图像|终稿)",
+        r"(?:暂不建议|不建议)[^\n。]{0,100}(?:作为|用于)[^\n。]{0,100}(?:成品|上架图)",
+    )
+    current_failure_pattern = (
+        r"(?:无法|未能|不能)[^\n。]{0,240}(?:完成|确认|修复|清除|保护|保证)"
+        r"|(?:图片|图像|结果|成品)(?:确实|仍然|依然|还是)?(?:未达标|不合格)"
+        r"|未能(?:满足|达到)[^\n。]{0,120}(?:要求|规则|标准)"
+        r"|未完全执行[^\n。]{0,120}(?:要求|规则)"
+    )
+    if (_direct_refusal_match(current_failure_pattern, text, current_context=True)
+            and any(_direct_refusal_match(pattern, text) for pattern in withholding_patterns)):
+        return "quality_rejected"
     # 上游成功结束的是消息，仍可能明确告知图片不合格；不能据状态码交付草稿。
     patterns = (
+        # 本轮明确否定成品可用性；仍经引用、否定和条件语过滤，不误杀普通质量提示。
+        r"这不符合你(?:的)?要求[^\n。]{0,120}标准[^\n。]{0,120}(?:不建议|暂不建议)[^\n。]{0,120}成品",
         r"(?:本次|这次|此次)?生成未能满足[^\n。]{0,300}(?:要求|交付)",
         r"(?:不能|无法|不应|不可)作为[^\n。]{0,100}(?:合格|最终)[^\n。]{0,100}交付",
         r"(?:未能|无法)(?:完成|生成|提供|交付)[^\n。]{0,120}(?:图片|图像|修改|编辑|终稿)",
@@ -354,7 +433,12 @@ def final_delivery_rejected(message: dict, *, completed: bool = False) -> bool:
         r"\b(?:cannot|can't|unable to|failed to)\s+(?:generate|create|edit|deliver|provide)\b",
         r"\b(?:does not|doesn't|did not|didn't|fails? to)\s+meet\s+(?:the|your)\s+requirements?\b",
     )
-    return any(re.search(pattern, text, re.I) for pattern in patterns)
+    return "quality_rejected" if any(_direct_refusal_match(pattern, text) for pattern in patterns) else None
+
+
+def final_delivery_rejected(message: dict, *, completed: bool = False) -> bool:
+    """兼容布尔判定接口，终态选择器另外保留策略与质量拒绝的具体原因。"""
+    return _final_delivery_rejection_reason(message, completed=completed) is not None
 
 
 def _final_assets(final: dict) -> tuple[list[tuple[str, str]], bool]:
@@ -475,8 +559,9 @@ def select_terminal_image_delivery(
                     and last["metadata"].get("bidi_voice_fem_message") is not True)
     if expected_final_message_id and last["id"] != expected_final_message_id:
         return reject("final_identity_mismatch")
-    if last["author"].get("role") == "assistant" and final_delivery_rejected(last, completed=formal_final):
-        return reject("quality_rejected")
+    refusal_reason = _final_delivery_rejection_reason(last, completed=formal_final)
+    if refusal_reason:
+        return reject(refusal_reason)
     if _pending_calls(turn):
         return reject("calls_pending")
     production = [i for i in tool_indexes if not _inspection(turn[i])]
@@ -508,14 +593,22 @@ def select_terminal_image_delivery(
             completion_source = "stored_completion"
     if not completion_source:
         return reject("completion_missing" if tool_indexes else "generation_pending")
-    if last["author"]["role"] == "assistant" and final_delivery_rejected(last, completed=True):
-        return reject("quality_rejected")
+    refusal_reason = _final_delivery_rejection_reason(last, completed=True)
+    if refusal_reason:
+        return reject(refusal_reason)
     if not tool_indexes:
         return reject("no_image_generated")
     if not production:
         return reject("no_image_generated")
     index = production[-1]
+    # 已完成的正式final会替代较早的展示片段；这些片段不代表另一次工具工作。
+    # 仅跳过final频道的纯文本in_progress，真实工具、思考、错误和最新final仍照常核验。
     if any(item["author"]["role"] == "assistant" and not _successful(item)
+           and not (formal_final and item.get("status") == "in_progress"
+                    and item.get("recipient", "all") == "all" and item.get("channel") == "final"
+                    and item.get("end_turn") is not True and not _failed(item)
+                    and item["content"].get("content_type") == "text"
+                    and all(isinstance(part, str) for part in item["content"].get("parts", [])))
            for item in turn[index + 1:-1]):
         return reject("tool_incomplete")
     # 查看图片不是新产物；但查看失败或未完成仍不能证明交付完成。

@@ -56,6 +56,8 @@ def get_image_response(relative_path: str) -> FileResponse | Response:
         "Access-Control-Allow-Methods": "GET, OPTIONS",
         "Access-Control-Allow-Headers": "*",
     }
+    if image_storage_service.is_temporary(relative_path):
+        headers["Cache-Control"] = "no-store, max-age=0"
     if image_storage_service.has_local(relative_path):
         return FileResponse(_safe_image_path(relative_path), headers=headers)
     return Response(content=image_storage_service.get_bytes(relative_path), media_type="image/png", headers=headers)
@@ -79,6 +81,9 @@ def _image_dimensions(path: Path) -> tuple[int, int] | None:
 
 
 def ensure_thumbnail(relative_path: str) -> Path:
+    if image_storage_service.is_temporary(relative_path):
+        # 关闭图库时的交付文件不能通过缩略图入口形成另一份长期副本。
+        raise HTTPException(status_code=404, detail="image not found")
     target = _thumbnail_path(relative_path)
     source_mtime = 0.0
     source: Path | None = None
@@ -119,6 +124,8 @@ def get_image_download_response(relative_path: str) -> FileResponse:
         "Access-Control-Allow-Methods": "GET, OPTIONS",
         "Access-Control-Allow-Headers": "*",
     }
+    if image_storage_service.is_temporary(relative_path):
+        cors_headers["Cache-Control"] = "no-store, max-age=0"
     if image_storage_service.has_local(relative_path):
         path = _safe_image_path(relative_path)
         headers = {**cors_headers, "Content-Disposition": f'attachment; filename="{path.name}"'}
@@ -358,6 +365,7 @@ def _auto_cleanup_worker(stop_event: threading.Event) -> None:
 
     while not stop_event.wait(1800):  # 每30分钟
         try:
+            image_storage_service.cleanup_temporary_images()
             config.cleanup_old_images()
             cleanup_image_thumbnails()
             usage = shutil.disk_usage(config.images_dir)

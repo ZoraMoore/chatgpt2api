@@ -2,6 +2,31 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as accountParsers from "./account-import-parsers.ts";
 
+test("账号导入隔离新增生图管理字段并保留来源priority和其他元数据", () => {
+  const management = {
+    image_priority: 0, image_priority_mode: "manual", image_priority_manual: 0,
+    image_quota_cap: 1000, image_quota_used: 0, image_quota_available: 1000,
+    image_quota_reserved: 1, image_quota_uncertain: 2,
+    image_quota_baseline: "known", image_quota_reset_at: "2026-11-08T00:00:00Z",
+  };
+  for (const raw of [
+    { access_token: "fixture-access", priority: 7, image_cleanup_enabled: true, ...management },
+    { priority: 7, image_cleanup_enabled: true, ...management,
+      credentials: { access_token: "fixture-access", priority: 8, ...management } },
+  ]) {
+    const payload = accountParsers.getAccountJsonAccount(raw);
+    assert.ok(payload);
+    assert.equal(payload.priority, 7);
+    assert.equal(payload.image_cleanup_enabled, true);
+    for (const key of Object.keys(management)) {
+      assert.equal(Object.hasOwn(payload, key), false);
+      if (payload.credentials) {
+        assert.equal(Object.hasOwn(payload.credentials as object, key), false);
+      }
+    }
+  }
+});
+
 test("无效 JSON 的错误不会回显凭据片段且限制输入大小", () => {
   assert.equal(typeof accountParsers.parseImportJson, "function");
   for (const input of ["{fixture-private-session", "x".repeat(262145)]) {

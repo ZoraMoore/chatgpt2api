@@ -56,7 +56,6 @@ class ScanTests(unittest.TestCase):
     def test_trashed_items_are_excluded(self):
         self.assertEqual({}, self.client([{"items": [{**row("a"), "trashed_at": "date"}]}]).scan())
 
-
     def test_long_file_names_survive_preview_delete_and_rescan(self):
         for length in (1868, 4124, 4547, 7184):
             with self.subTest(length=length):
@@ -104,6 +103,52 @@ class ScanTests(unittest.TestCase):
 
 
 class DeleteTests(unittest.TestCase):
+    def test_fast_index_is_verified_after_two_seconds(self):
+        client = Mock()
+        client.post.return_value = {"success": True}
+        client.scan.return_value = {}
+        waits = []
+        clear_snapshot(client, {"a": item("a")}, lambda **_: None, sleep=waits.append)
+        self.assertEqual([0.3, 2], waits)
+        client.scan.assert_called_once()
+
+    def test_slow_index_waits_without_immediately_repeating_delete(self):
+        client = Mock()
+        client.post.return_value = {"success": True}
+        client.scan.side_effect = [{"a": item("a")}, {}]
+        waits = []
+        clear_snapshot(client, {"a": item("a")}, lambda **_: None, sleep=waits.append)
+        self.assertEqual([0.3, 2, 18], waits)
+        client.post.assert_called_once()
+
+    def test_file_failure_stops_account_before_submitting_later_batches(self):
+        client = Mock()
+        client.scan.return_value = {}
+        client.post.return_value = {"files": [{"library_file_id": "0", "status_code": 403,
+                                               "error": "private-response"}]}
+        with self.assertRaisesRegex(ImageSpaceError, "403") as error:
+            clear_snapshot(client, {str(i): item(str(i)) for i in range(51)},
+                           lambda **_: None, sleep=lambda _: None)
+        self.assertNotIn("private-response", str(error.exception))
+        client.post.assert_called_once()
+        client.scan.assert_not_called()
+
+    def test_explicit_failure_without_status_stops_and_conflict_is_verified(self):
+        for response in ({"success": False}, {"files": [{"library_file_id": "a", "success": False}]}):
+            with self.subTest(response=response):
+                client = Mock()
+                client.post.return_value = response
+                with self.assertRaises(ImageSpaceError):
+                    clear_snapshot(client, {"a": item("a")}, lambda **_: None, sleep=lambda _: None)
+                client.post.assert_called_once()
+                client.scan.assert_not_called()
+        client = Mock()
+        client.post.return_value = {"files": [{"library_file_id": "a", "status_code": 409, "success": False}]}
+        client.scan.return_value = {}
+        progress = {}
+        clear_snapshot(client, {"a": item("a")}, lambda **f: progress.update(f), sleep=lambda _: None)
+        self.assertEqual(1, progress["verified"])
+
     def test_delayed_index_and_conflicts_are_verified_without_deleting_new_images(self):
         snapshot = {"a": item("a")}
         client = Mock()
@@ -165,6 +210,17 @@ class RequestTests(unittest.TestCase):
                 client.post(DELETE_PATH, {})
             self.assertEqual(1, client.session.post.call_count)
 
+    def test_html_response_has_safe_status_summary(self):
+        client = self.client([])
+        response = Mock(status_code=200, headers={"content-type": "text/html"},
+                        text="<!DOCTYPE html><title>private-response</title>")
+        response.json.side_effect = ValueError("private-response")
+        client.session.post.side_effect = [response]
+        with self.assertRaisesRegex(ImageSpaceError, "HTML.*200") as error:
+            client.post(DELETE_PATH, {})
+        self.assertNotIn("private-response", str(error.exception))
+        response.json.assert_not_called()
+
     def test_conflict_can_be_rescanned_and_rate_limit_retried(self):
         self.assertEqual({}, self.client([409]).post(DELETE_PATH, {}))
         client = self.client([429, 200])
@@ -215,6 +271,51 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn("private-token", str(job))
         with self.assertRaises(ImageSpaceError):
             self.service.execute(job_id)
+
+    def test_failed_preview_keeps_successful_snapshots_at_original_indices(self):
+        records = [{"access_token": f"fixture-{i}", "email": f"row{i}@example.test"} for i in range(3)]
+        self.accounts.list_accounts.return_value = records
+        self.accounts.get_account.side_effect = lambda token: next(a for a in records if a["access_token"] == token)
+        for failed_index in range(3):
+            with self.subTest(failed_index=failed_index):
+                clients = [Mock() for _ in records]
+                for i, client in enumerate(clients):
+                    client.scan.return_value = {str(i): item(str(i))}
+                clients[failed_index].scan.side_effect = ImageSpaceError("上游 HTTP 403")
+                factory = Mock(side_effect=lambda account: clients[records.index(account)])
+                self.service = ImageSpaceService(self.accounts, factory)
+                job_id = self.service.preview([], all_accounts=True)
+                self.wait_done()
+                job = self.service.get(job_id)
+                self.assertEqual("ready", job["status"])
+                self.assertTrue(job["accounts"][failed_index]["preview_failed"])
+                for client in clients:
+                    client.scan.assert_called_once()
+                    client.post.assert_not_called()
+                with patch("services.image_space_service.clear_snapshot") as clear:
+                    self.service.execute(job_id)
+                    self.wait_done()
+                self.assertEqual(2, clear.call_count)
+                self.assertEqual([str(i) for i in range(3) if i != failed_index],
+                                 [next(iter(call.args[1])) for call in clear.call_args_list])
+                job = self.service.get(job_id)
+                self.assertEqual("partial", job["status"])
+                self.assertEqual(["failed" if i == failed_index else "completed" for i in range(3)],
+                                 [a["phase"] for a in job["accounts"]])
+
+    def test_execution_failure_stops_one_account_and_continues_next(self):
+        second = {"access_token": "second-fixture", "email": "second@example.test"}
+        self.accounts.list_accounts.return_value = [self.account, second]
+        self.accounts.get_account.side_effect = lambda token: self.account if token == self.account["access_token"] else second
+        job_id = self.service.preview([], all_accounts=True)
+        self.wait_done()
+        with patch("services.image_space_service.clear_snapshot", side_effect=[ImageSpaceError("上游 HTTP 403"), None]) as clear:
+            self.service.execute(job_id)
+            self.wait_done()
+        self.assertEqual(2, clear.call_count)
+        job = self.service.get(job_id)
+        self.assertEqual("partial", job["status"])
+        self.assertEqual(["failed", "completed"], [a["phase"] for a in job["accounts"]])
 
     def test_expiration_busy_and_adobe_exclusion(self):
         self.service.active = True
@@ -273,6 +374,50 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(307, response.status_code)
         self.assertEqual("/accounts", response.headers["location"])
         self.assertEqual(200, self.client.get("/account-image-space.js").status_code)
+
+    def test_unknown_api_route_never_falls_back_to_html(self):
+        from api.app import create_app
+        client = TestClient(create_app())
+        response = client.get("/api/accounts/image-space/not-a-route", headers=self.auth)
+        self.assertEqual(404, response.status_code)
+        self.assertIn("application/json", response.headers["content-type"])
+
+    def test_api_workflow_keeps_going_after_preview_and_delete_errors(self):
+        records = [{"access_token": f"fixture-{i}", "email": f"row{i}@example.test"} for i in range(3)]
+        accounts = Mock()
+        accounts.list_accounts.return_value = records
+        accounts.get_account.side_effect = lambda token: next(a for a in records if a["access_token"] == token)
+        clients = [Mock() for _ in records]
+        clients[0].scan.return_value = {"a": item("a")}
+        clients[0].post.side_effect = ImageSpaceError("上游返回 HTML 页面（HTTP 200），当前账号已停止")
+        clients[1].scan.side_effect = ImageSpaceError("上游 HTTP 403")
+        clients[2].scan.side_effect = [{"c": item("c")}, {}]
+        clients[2].post.return_value = {"success": True}
+        service = ImageSpaceService(accounts, lambda account: clients[records.index(account)])
+
+        def wait():
+            deadline = time.monotonic() + 3
+            while service.active and time.monotonic() < deadline:
+                time.sleep(.001)
+            self.assertFalse(service.active)
+
+        with patch.object(image_space, "image_space_service", service):
+            response = self.client.post("/api/accounts/image-space/preview", json={"all_accounts": True}, headers=self.auth)
+            self.assertEqual(202, response.status_code)
+            path = "/api/accounts/image-space/jobs/" + response.json()["id"]
+            wait()
+            self.assertEqual("ready", self.client.get(path, headers=self.auth).json()["status"])
+            with patch("services.image_space_service.clear_snapshot",
+                       side_effect=lambda c, s, update: clear_snapshot(c, s, update, sleep=lambda _: None)):
+                response = self.client.post(path + "/execute", json={"confirm": True}, headers=self.auth)
+                self.assertEqual(202, response.status_code)
+                wait()
+            result = self.client.get(path, headers=self.auth).json()
+        self.assertEqual("partial", result["status"])
+        self.assertEqual(["failed", "failed", "completed"], [a["phase"] for a in result["accounts"]])
+        self.assertEqual(1, result["accounts"][2]["verified"])
+        clients[1].post.assert_not_called()
+        self.assertNotIn("fixture-", str(result))
 
 
 if __name__ == "__main__":

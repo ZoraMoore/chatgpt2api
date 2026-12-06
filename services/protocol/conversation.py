@@ -8,6 +8,7 @@ import math
 from io import BytesIO
 import re
 import threading
+import uuid
 import time
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
@@ -17,12 +18,14 @@ import tiktoken
 from PIL import Image
 from curl_cffi.requests.exceptions import RequestException
 
-from services.account_service import account_service
-from services.image_quota import ImageQuotaExceeded, detect_message_limit, raise_image_quota
+from services.account_service import AccountPreflightUnavailable, account_service
+from services.image_quota import ImageQuotaExceeded, detect_message_limit, raise_image_quota, image_quota_evidence_from_http, image_throttle_evidence_from_http, image_readback_throttle_evidence_from_http
 from services.config import config
 from services.image_execution import image_work_pool
+from services.image_choice import image_choice_parent
 from services.image_storage_service import image_storage_service
 from services.protocol.final_image import FinalImageTracker
+from services.protocol.tool_lifecycle_diagnostics import ToolLifecycleDiagnostics
 from services.protocol.terminal_image_delivery import select_terminal_image_delivery, final_delivery_rejected, _branch, _failed
 from services.protocol.image_delivery import (ImageDeliveryEvidence, bind_input_assets, delivery_context, scope_turn,
     make_completion_receipt, observed_evidence, observed_snapshot_reason, merge_observed_evidence)
@@ -91,10 +94,11 @@ class ImageGenerationError(Exception):
 
 def image_quota_error(exc: ImageQuotaExceeded) -> ImageGenerationError:
     from datetime import datetime, timezone
-    restore = datetime.fromtimestamp(exc.restore_at, timezone.utc).isoformat()
-    return ImageGenerationError(str(exc), status_code=429, error_type="rate_limit_error", code="image_quota_exceeded",
+    restore = datetime.fromtimestamp(exc.restore_at, timezone.utc).isoformat() if exc.restore_at is not None else ""
+    return ImageGenerationError(str(exc), status_code=429, error_type="rate_limit_error", code="image_request_rate_limited" if exc.record.get("source") in {"upstream_http_image_throttle", "upstream_http_conversation_throttle"} else "image_quota_exceeded",
         conversation_id=exc.conversation_id, restore_at=restore, image_execution=[{"image_quota_limit": {
-            "source": exc.record.get("source"), "occurred_at": exc.record.get("occurred_at"), "restore_at": restore}}])
+            "source": exc.record.get("source"), "occurred_at": exc.record.get("occurred_at"), "restore_at": restore,
+            **({"http_status": 429} if exc.record.get("source") == "upstream_http_conversation_throttle" else {})}}])
 
 
 def public_image_error_message(message: str) -> str:
@@ -253,7 +257,9 @@ def assistant_history_messages(messages: list[dict[str, Any]]) -> list[str]:
 
 
 def build_image_prompt(prompt: str, size: str | None, quality: str = "auto") -> str:
-    hints = []
+    hints = ["这是直接生成图片的请求，无需向用户追问或请求确认。存在多种可行方案时，"
+             "在遵守用户明确要求的前提下自行选择最合理的方案并直接生成图片；"
+             "不得为省略确认而降低主体保护、内容或质量要求。"]
     if size:
         hints.append(f"输出图片尺寸为 {size}。")
     if quality:
@@ -668,37 +674,43 @@ def iter_conversation_payloads(payloads: Iterator[str], history_text: str = "",
     state = ConversationState()
     history_messages = history_messages or []
     history_index = 0
-    for payload in payloads:
-        # print(f"[upstream_sse] {payload}", flush=True)
-        if not payload:
-            continue
-        if payload == "[DONE]":
-            yield conversation_base_event("conversation.done", state, done=True)
-            break
-        try:
-            event = json.loads(payload)
-        except json.JSONDecodeError:
-            update_conversation_state(state, payload)
-            yield conversation_base_event("conversation.raw", state, payload=payload)
-            continue
-        if not isinstance(event, dict):
+    try:
+        for payload in payloads:
+            # print(f"[upstream_sse] {payload}", flush=True)
+            if not payload:
+                continue
+            if payload == "[DONE]":
+                yield conversation_base_event("conversation.done", state, done=True)
+                break
+            try:
+                event = json.loads(payload)
+            except json.JSONDecodeError:
+                update_conversation_state(state, payload)
+                yield conversation_base_event("conversation.raw", state, payload=payload)
+                continue
+            if not isinstance(event, dict):
+                yield conversation_base_event("conversation.event", state, raw=event)
+                continue
+            update_conversation_state(state, payload, event)
+            if history_index < len(history_messages) and event_assistant_text(event, history_text) == history_messages[history_index]:
+                history_index += 1
+                state.raw_text = ""
+                state.text = ""
+                continue
+            next_raw_text = assistant_raw_text(event, state.raw_text, history_text)
+            next_text = sanitize_output_text(next_raw_text)
+            state.raw_text = next_raw_text
+            if next_text != state.text:
+                delta = next_text[len(state.text):] if next_text.startswith(state.text) else next_text
+                state.text = next_text
+                yield conversation_base_event("conversation.delta", state, raw=event, delta=delta)
+                continue
             yield conversation_base_event("conversation.event", state, raw=event)
-            continue
-        update_conversation_state(state, payload, event)
-        if history_index < len(history_messages) and event_assistant_text(event, history_text) == history_messages[history_index]:
-            history_index += 1
-            state.raw_text = ""
-            state.text = ""
-            continue
-        next_raw_text = assistant_raw_text(event, state.raw_text, history_text)
-        next_text = sanitize_output_text(next_raw_text)
-        state.raw_text = next_raw_text
-        if next_text != state.text:
-            delta = next_text[len(state.text):] if next_text.startswith(state.text) else next_text
-            state.text = next_text
-            yield conversation_base_event("conversation.delta", state, raw=event, delta=delta)
-            continue
-        yield conversation_base_event("conversation.event", state, raw=event)
+    finally:
+        # 普通 for 不会向上游传递 close；DONE、异常和消费者早退都须释放连接。
+        close = getattr(payloads, "close", None)
+        if callable(close):
+            close()
 
 
 def conversation_events(
@@ -928,7 +940,7 @@ def _delivery_checkpoint(backend, request, context, conversation_id, index, tota
 def _deliver_conversation_final(backend, request, tracker, evidence, conversation_id, index, total,
                                 *, document=None, observed_calls=None, resume=False, has_reference=False,
                                 readback_deadline=None, readback_attempts=0, allow_terminal_recovery=True,
-                                recovery_window=8.0, source_error_type=""):
+                                recovery_window=8.0, source_error_type="", lifecycle=None):
     """统一完成判定、原会话确认和唯一产物交付；生成POST始终不重放。"""
     context = delivery_context(backend, request)
     observed_calls = observed_calls or {}
@@ -936,7 +948,7 @@ def _deliver_conversation_final(backend, request, tracker, evidence, conversatio
     info = {}
     attempts = readback_attempts
 
-    def fail(message, code="image_final_unconfirmed"):
+    def fail(message, code="image_final_unconfirmed", *, status_code=502, error_type="server_error"):
         reason = info.get("reason") or code
         if reason == "ready":
             reason = code
@@ -954,7 +966,8 @@ def _deliver_conversation_final(backend, request, tracker, evidence, conversatio
                      "error_type": info.get("error_type", ""), "binding_details": binding_details})
         if getattr(backend, "_image_recovery_started", False) is True:
             _delivery_checkpoint(backend, request, context, conversation_id, index, total, phase="error", reason=reason)
-        error = ImageGenerationError(message, code=code, conversation_id=conversation_id,
+        error = ImageGenerationError(message, status_code=status_code, error_type=error_type,
+                                     code=code, conversation_id=conversation_id,
                                      image_execution=[summary], delivery_context=context)
         error.recovery_task_id = getattr(backend, "_image_recovery_task_id", "")
         raise error
@@ -992,12 +1005,18 @@ def _deliver_conversation_final(backend, request, tracker, evidence, conversatio
             if reason:
                 info["reason"] = reason
                 return None
-        return select_terminal_image_delivery(
+        selected = select_terminal_image_delivery(
             value, conversation_id=conversation_id,
             submitted_message_id=context.get("submitted_message_id", ""),
             required_tool_message_ids=known_tools, required_tool_calls=observed_calls,
             completed_final_message_id=evidence.completed_final_id() if not tracker.review_requested else "",
             completion_receipt=context.get("completion_receipt"), diagnostic=info)
+        if (selected is None and info.get("reason") in {"artifact_missing", "no_image_generated", "ambiguous_final_choice"}
+                and image_choice_parent(value, conversation_id, context.get("submitted_message_id", ""),
+                                        allow_policy_context=True)):
+            # 新请求在运输层最多自动续答一次；后台只读恢复遇到已完成选择题应立即停止。
+            info["reason"] = "user_choice_required"
+        return selected
 
     selected = choose(candidate, binding=bind_info) if resume or tracker.stream_complete or source_error_type else None
     if selected is None and not info:
@@ -1025,6 +1044,10 @@ def _deliver_conversation_final(backend, request, tracker, evidence, conversatio
         deadline = min(deadline, supplied)
     while (allow_terminal_recovery and selected is None and info.get("reason") in recoverable
            and attempts < (40 if recovery_window > 8 else 4) and conversation_id):
+        readback_limit = getattr(backend, "_image_readback_limit_error", None)
+        if isinstance(readback_limit, ImageQuotaExceeded):
+            # 原SSE最终仍无可交付图片；保留已登记的429，不能重新轰击读取接口。
+            raise readback_limit
         remaining = deadline - time.monotonic()
         if remaining <= 0.05:
             break
@@ -1042,9 +1065,18 @@ def _deliver_conversation_final(backend, request, tracker, evidence, conversatio
             raise
         except Exception as exc:
             # 网络/上游读回异常可以重查；选择器和证据代码错误必须原样暴露，不能伪装成等待。
+            throttle_evidence = image_readback_throttle_evidence_from_http(exc)
+            if throttle_evidence is not None:
+                raise_image_quota(backend, throttle_evidence)
             info.clear()
             info.update(reason="readback_unavailable", error_type=type(exc).__name__)
+            status = getattr(exc, "status_code", None)
+            if type(status) is int and 100 <= status <= 599:
+                info["http_status"] = status
         else:
+            if lifecycle is not None:
+                lifecycle.observe_snapshot(snapshot, source="readback")
+                lifecycle.flush("readback")
             candidate = bind_input_assets(snapshot, context, diagnostic=bind_info)
             if not bind_info:
                 candidate = evidence.reconcile_snapshot(candidate, context)
@@ -1061,9 +1093,24 @@ def _deliver_conversation_final(backend, request, tracker, evidence, conversatio
                         _delivery_checkpoint(backend, request, context, conversation_id, index, total, reason=info.get("reason", ""))
         logger.info({"event": "image_delivery_readback", "conversation_id": conversation_id,
                      "attempt": attempts, "reason": info.get("reason"), "ready": selected is not None,
-                     "error_type": info.get("error_type", "")})
+                     "error_type": info.get("error_type", ""), "http_status": info.get("http_status")})
     if selected is None:
         reason = info.get("reason", "completion_missing")
+        if (reason == "generation_pending" and evidence.done_received and not source_error_type
+                and not bind_info and not known_tools and not observed_calls):
+            turn = scope_turn(candidate, context.get("submitted_message_id", ""))
+            if (turn and all(item["author"]["role"] in {"user", "system", "developer"} for item in turn)
+                    and not any(item.get("author", {}).get("role") in {"assistant", "tool"}
+                                for item in evidence.messages.values())):
+                # 正常结束后有限读回仍没有任何上游输出；系统消息的end_turn不能充当产图证明。
+                # 明确区分无输出与已有产物待核验，不再把参考图包装成可继续确认的图片。
+                info["reason"] = "no_upstream_response"
+                fail("GPT上游已结束响应，但未返回助手回复或生成图片。", "no_image_generated")
+        if reason == "user_choice_required":
+            fail("上游停在方案选择，未生成图片，已停止继续等待。", "image_user_choice_required")
+        if reason == "content_policy_rejected":
+            fail("上游因内容政策拒绝了本次图片生成，请调整提示词后重试。", "content_policy_violation",
+                 status_code=400, error_type="invalid_request_error")
         if reason == "quality_rejected":
             fail("上游明确表示本次图片未满足要求，未交付合格的最终图片。", "image_quality_rejected")
         if reason in {"last_tool_failed", "generation_failed"}:
@@ -1166,6 +1213,9 @@ def stream_image_outputs(
     bound_probe_conversation = ""
     terminal_observation_safe = True
     has_reference = bool(request.images) or resume_has_reference
+    lifecycle = (ToolLifecycleDiagnostics(logger.info, generation_id=getattr(backend, "_image_generation_id", ""))
+                 if request.image_transport == "conversation" else None)
+    backend._image_tool_lifecycle = lifecycle
     # 主站普通会话新请求在流结束后只交付现有产物；显式续查保留原有协议。
     direct_result_only = request.image_transport == "conversation" and not resume_conversation_id
     backend._image_fail_without_result_on_stream_end = direct_result_only
@@ -1181,6 +1231,9 @@ def stream_image_outputs(
             resume_conversation_id, timeout_secs=min(3.0 if request.image_transport == "conversation" else 60.0, resume_budget),
         )
         delivery_document = document
+        if lifecycle is not None:
+            lifecycle.observe_snapshot(document, source="resume_snapshot")
+            lifecycle.flush("resume_snapshot")
         if request.image_transport == "conversation":
             resume_context = delivery_context(backend, request)
             binding = {}
@@ -1217,10 +1270,15 @@ def stream_image_outputs(
             if isinstance(raw, dict):
                 final_images.update(raw)
                 message = final_images.current
+                if lifecycle is not None and not resume_conversation_id:
+                    # 运输层可能合成辅助读取的消息；原始 SSE 在传输入口另行标记，不能混为一类证据。
+                    lifecycle.observe_stream(raw, message, source="transport_stream",
+                                             conversation_id=final_images.conversation_id)
                 delivery_evidence.observe(message, final_images.conversation_id or event.get("conversation_id", ""))
                 delivery_evidence.complete(raw, message)
                 if final_images.conversation_id and final_images.conversation_id != bound_probe_conversation and not resume_conversation_id:
-                    account_service.bind_image_probe_conversation(getattr(backend, "access_token", ""), final_images.conversation_id)
+                    account_service.bind_image_probe_conversation(getattr(backend, "access_token", ""), final_images.conversation_id,
+                        generation_id=getattr(backend, "_image_generation_id", None))
                     bound_probe_conversation = final_images.conversation_id
                 evidence = detect_message_limit(message, final_images.conversation_id or event.get("conversation_id") or "",
                     user_text=getattr(backend, "_image_quota_prompt", request.prompt), fallback_id=getattr(backend, "_image_submitted_message_id", ""))
@@ -1236,6 +1294,9 @@ def stream_image_outputs(
                     else:
                         observed_tool_calls[message_id] = recipient
             if event.get("done"):
+                if lifecycle is not None and not resume_conversation_id:
+                    lifecycle.observe_stream({"type": "done"}, source="transport_stream",
+                                             conversation_id=final_images.conversation_id)
                 final_images.stream_complete = True
                 delivery_evidence.done_received = True
             if event.get("type") == "conversation.delta":
@@ -1264,6 +1325,15 @@ def stream_image_outputs(
             raise
         # 生成已经发送；保留当前证据，只读原会话，不能让异常绕过统一交付。
         stream_error = exc
+    finally:
+        # 额度等业务异常会中断 for；此时仍须同步关闭嵌套流，不能留到异步线程 GC。
+        close = getattr(events, "close", None)
+        try:
+            if callable(close):
+                close()
+        finally:
+            if lifecycle is not None:
+                lifecycle.flush("stream_end")
 
     conversation_id = str(last.get("conversation_id") or final_images.conversation_id or "")
     if request.image_transport == "conversation":
@@ -1274,7 +1344,8 @@ def stream_image_outputs(
             document=delivery_document, observed_calls=observed_tool_calls, resume=bool(resume_conversation_id),
             has_reference=has_reference, readback_deadline=recovery_deadline, recovery_window=recovery_window,
             source_error_type=type(stream_error).__name__ if stream_error else "",
-            readback_attempts=initial_readback_attempts, allow_terminal_recovery=allow_terminal_recovery)
+            readback_attempts=initial_readback_attempts, allow_terminal_recovery=allow_terminal_recovery,
+            lifecycle=lifecycle)
         return
     # 读回文档不能遗漏直播已经看到的工具工作，或回退到更早的一张图。
     observed_final_id = final_images.final.get("id", "")
@@ -1929,17 +2000,23 @@ def _generate_single_image_impl(
     text_reply_retry_count = 0
     account_email = ""
 
+    pre_submit_attempts = 0
     while True:
+        generation_id = uuid.uuid4().hex
+        not_consumed = False
         try:
             if request.progress_callback:
                 request.progress_callback("getting_account")
             plan_type, _ = split_image_model(request.model)
             codex_model = is_codex_image_model(request.model)
             token = account_service.get_available_access_token(
-                plan_type=plan_type,
+                plan_type=plan_type, generation_id=generation_id,
                 source_type="codex" if codex_model else None,
                 plan_types=("plus", "team", "pro") if codex_model and not plan_type else None,
             )
+        except AccountPreflightUnavailable:
+            # 保留“尚未提交”的临时错误；否则通用包装会吞掉503及安全重试语义。
+            raise
         except RuntimeError as exc:
             raise ImageGenerationError(str(exc) or "image generation failed", account_email=account_email) from exc
 
@@ -1995,6 +2072,10 @@ def _generate_single_image_impl(
 
         try:
             backend = OpenAIBackendAPI(access_token=token)
+            backend._image_generation_id = generation_id
+            backend._image_submission_guard = lambda: account_service.assert_image_submission_allowed(token, generation_id)
+            backend._image_continuation_guard = lambda cid: account_service.assert_image_submission_allowed(
+                token, generation_id, continuation_conversation_id=cid)
             backend.image_transport = request.image_transport
             if callable(request.delivery_checkpoint_callback):
                 backend._image_resume_account_ref = account_service.image_account_ref(token)
@@ -2034,6 +2115,11 @@ def _generate_single_image_impl(
             succeeded = True
             return outputs
         except ImageQuotaExceeded as exc:
+            # 读取被限流不能证明原生成没有消耗额度；保留待结算租约供原会话续查。
+            not_consumed = exc.record.get("source") != "upstream_http_conversation_throttle"
+            if getattr(exc, "before_generation_submit", False) is True and pre_submit_attempts < 2:
+                pre_submit_attempts += 1
+                continue
             raise attach_context(image_quota_error(exc)) from exc
         except ImagePollTimeoutError as exc:
             attach_context(exc)
@@ -2075,7 +2161,8 @@ def _generate_single_image_impl(
             # 如果是模型返回文本而非图片，尝试换账号重试
             if (is_model_text_reply_instead_of_image(error_text) and not emitted_for_token
                     and not getattr(getattr(backend, "_voice_image_session", None), "sent", False)
-                    and not getattr(backend, "_webimage_generation_sent", False)):
+                    and not getattr(backend, "_webimage_generation_sent", False)
+                    and getattr(backend, "_image_generation_committed", False) is not True):
                 text_reply_retry_count += 1
                 if text_reply_retry_count <= MAX_TEXT_REPLY_RETRIES:
                     logger.warning({
@@ -2109,6 +2196,17 @@ def _generate_single_image_impl(
             })
             raise
         except Exception as exc:
+            if getattr(exc, "before_generation_submit", False) is True and pre_submit_attempts < 2:
+                pre_submit_attempts += 1
+                continue
+            evidence = image_quota_evidence_from_http(exc) or image_throttle_evidence_from_http(exc)
+            if evidence is not None:
+                record = account_service.mark_image_quota_limit(token, evidence)
+                not_consumed = True
+                if getattr(backend, "_image_generation_committed", False) is not True and pre_submit_attempts < 2:
+                    pre_submit_attempts += 1
+                    continue
+                raise attach_context(image_quota_error(ImageQuotaExceeded(record))) from exc
             last_error = str(exc)
             logger.warning({
                 "event": "image_stream_fail",
@@ -2118,7 +2216,8 @@ def _generate_single_image_impl(
             })
             if (not emitted_for_token and is_token_invalid_error(last_error)
                     and not getattr(getattr(backend, "_voice_image_session", None), "sent", False)
-                    and not getattr(backend, "_webimage_generation_sent", False)):
+                    and not getattr(backend, "_webimage_generation_sent", False)
+                    and getattr(backend, "_image_generation_committed", False) is not True):
                 refreshed_token = account_service.refresh_access_token(token, force=True, event="image_stream")
                 if refreshed_token and refreshed_token != token:
                     token = refreshed_token
@@ -2137,7 +2236,12 @@ def _generate_single_image_impl(
             finally:
                 # 语音会话关闭后再一次性结算并释放槽，避免同账号新任务与旧连接重叠。
                 try:
-                    account_service.mark_image_result(token, succeeded)
+                    cid = getattr(backend, "image_conversation_id", "") if backend is not None else ""
+                    if not isinstance(cid, str) or not cid:
+                        cid = next((item.conversation_id for item in reversed(outputs) if item.conversation_id), "")
+                    if isinstance(cid, str) and cid:
+                        account_service.bind_image_generation(generation_id, cid)
+                    account_service.mark_image_result(token, succeeded, generation_id=generation_id, not_consumed=not_consumed)
                 finally:
                     if backend is not None and getattr(backend, "_image_recovery_started", False) is True:
                         saved = getattr(backend, "_image_checkpoint_context", None)
@@ -2158,7 +2262,9 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
         from services.firefly.models import list_model_names as list_firefly_model_names
 
         supported = sorted(IMAGE_MODELS) + list_firefly_model_names()
-        raise ImageGenerationError("unsupported image model,supported models: " + ", ".join(supported))
+        raise ImageGenerationError("unsupported image model,supported models: " + ", ".join(supported),
+                                   status_code=400, error_type="invalid_request_error",
+                                   code="unsupported_image_model", param="model")
 
     if request.n <= 1:
         # 单张图片，直接执行（无需线程池开销）
@@ -2240,6 +2346,9 @@ def stream_image_outputs_with_pool(request: ConversationRequest) -> Iterator[Ima
                 })
 
     if not emitted:
+        if len(errors) == request.n and all(isinstance(exc, AccountPreflightUnavailable) for exc in errors.values()):
+            # 只有全部子请求均未提交才保留该信号，混合上游失败不能诱导整批重放。
+            raise next(iter(errors.values()))
         if not last_error:
             last_error = "no account in the pool could generate images — check account quota and rate-limit status"
         raise ImageGenerationError(image_stream_error_message(last_error), conversation_id="")

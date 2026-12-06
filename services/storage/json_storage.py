@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from services.storage.base import StorageBackend
+from services.storage.json_snapshot import CachedJSONSnapshot
 
 
 class JSONStorageBackend(StorageBackend):
@@ -12,6 +13,7 @@ class JSONStorageBackend(StorageBackend):
 
     def __init__(self, file_path: Path, auth_keys_path: Path | None = None):
         self.file_path = file_path
+        self._accounts_snapshot = CachedJSONSnapshot(file_path)
         self.auth_keys_path = auth_keys_path or file_path.with_name("auth_keys.json")
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         self.auth_keys_path.parent.mkdir(parents=True, exist_ok=True)
@@ -26,21 +28,19 @@ class JSONStorageBackend(StorageBackend):
         except (json.JSONDecodeError, Exception):
             return []
 
-    @staticmethod
-    def _save_json_list(file_path: Path, items: list[dict[str, Any]]) -> None:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_text(
-            json.dumps(items, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
     def load_accounts(self) -> list[dict[str, Any]]:
         """从 JSON 文件加载账号数据"""
         return self._load_json_list(self.file_path)
 
     def save_accounts(self, accounts: list[dict[str, Any]]) -> None:
         """保存账号数据到 JSON 文件"""
-        self._save_json_list(self.file_path, accounts)
+        records = {}
+        for index, account in enumerate(accounts):
+            key = str(account.get("management_id") or account.get("access_token") or index)
+            if key in records:
+                key = f"duplicate:{index}:{key}"
+            records[key] = account
+        self._accounts_snapshot.save(records)
 
     def load_auth_keys(self) -> list[dict[str, Any]]:
         """从 JSON 文件加载鉴权密钥数据"""

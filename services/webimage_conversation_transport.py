@@ -24,6 +24,8 @@ from utils.log import logger
 
 _CODEX_HEADERS = {"originator", "x-openai-codex-window-type", "x-openai-web-frontend",
                   "x-oai-mcp-form-version", "chatgpt-account-id", "oai-did"}
+_CHOICE_BUFFER_BYTES = 256 * 1024
+_CHOICE_BUFFER_EVENTS = 256
 
 
 def _conduit_token(value):
@@ -49,6 +51,16 @@ class WebImageConversationTransport:
         self.parent_id = new_uuid()
         self.message_id = new_uuid()
         self.turn_id = new_uuid()
+        self.conversation_id = ""
+
+    def _continue_from(self, conversation_id, parent_message_id):
+        if conversation_id == "" and parent_message_id == "":
+            return
+        from services.protocol.terminal_image_delivery import _valid_id
+        if not _valid_id(conversation_id) or not _valid_id(parent_message_id):
+            raise ValueError("invalid image continuation identity")
+        self.conversation_id = conversation_id
+        self.parent_id = parent_message_id
 
     def headers(self, path, requirements=None, conduit="", *, stream=False):
         headers = dict(self.session.headers)
@@ -131,9 +143,10 @@ class WebImageConversationTransport:
         return {"file_id": file_id, "file_name": filename, "file_size": len(data), "mime_type": mime,
                 "width": width, "height": height}
 
-    def prepare(self, prompt, requirements, model):
+    def prepare(self, prompt, requirements, model, *, conversation_id="", parent_message_id="", timeout=60):
+        self._continue_from(conversation_id, parent_message_id)
         upstream_model, effort = self.model_settings(model)
-        if upstream_model in WEB_IMAGE_26_MODELS:
+        if upstream_model in WEB_IMAGE_26_MODELS and not self.conversation_id:
             self.parent_id = "client-created-root"
         path = "/backend-api/f/conversation/prepare"
         payload = {"action": "next", "fork_from_shared_post": False, "parent_message_id": self.parent_id,
@@ -145,8 +158,10 @@ class WebImageConversationTransport:
                    "client_contextual_info": {"app_name": "chatgpt.com"}}
         if effort:
             payload["thinking_effort"] = effort
+        if self.conversation_id:
+            payload["conversation_id"] = self.conversation_id
         response = self.session.post(self.backend.base_url + path, headers=self.headers(path, requirements),
-                                     json=payload, timeout=60)
+                                     json=payload, timeout=timeout)
         try:
             ensure_ok(response, path)
             body = response.json()
@@ -161,10 +176,11 @@ class WebImageConversationTransport:
         finally:
             response.close()
 
-    def payload(self, prompt, model, references):
+    def payload(self, prompt, model, references, *, conversation_id="", parent_message_id=""):
+        self._continue_from(conversation_id, parent_message_id)
         upstream_model, effort = self.model_settings(model)
         named_model = upstream_model in WEB_IMAGE_26_MODELS
-        if named_model:
+        if named_model and not self.conversation_id:
             self.parent_id = "client-created-root"
         parts = [{"content_type": "image_asset_pointer", "asset_pointer": f"file-service://{item['file_id']}",
                   "width": item["width"], "height": item["height"], "size_bytes": item["file_size"]}
@@ -191,19 +207,148 @@ class WebImageConversationTransport:
                    "paragen_cot_summary_display_override": "allow", "force_parallel_switch": "auto"}
         if effort:
             payload["thinking_effort"] = effort
+        if self.conversation_id:
+            payload["conversation_id"] = self.conversation_id
         return payload
 
     def generate(self, payload, requirements, conduit, timeout):
         from services.image_generation_stream import stream_image_generation
 
         path = "/backend-api/f/conversation"
+        conversation_id = getattr(self, "conversation_id", "")
         # 在调用网络之前置位：发送异常不能证明远端未接单，账号层也不得换号重发。
+        from services.image_submission import guard_image_submission
+        if conversation_id:
+            continuation_guard = getattr(self.backend, "_image_continuation_guard", None)
+            if not callable(continuation_guard):
+                raise RuntimeError("image continuation guard unavailable")
+            # prepare期间账号可能进入冷却；复核同一已提交租约，不能再次submit或预占。
+            continuation_guard(conversation_id)
+        guard_image_submission(self.backend)
         self.backend._webimage_generation_sent = True
         self.backend._image_submitted_message_id = self.message_id
-        self.backend.image_conversation_id = ""
+        self.backend.image_conversation_id = conversation_id
         yield from stream_image_generation(
             self.backend, payload, self.headers(path, requirements, conduit, stream=True), timeout,
         )
+
+
+def _choice_work_started(message):
+    from services.image_choice import contains_image_choice_asset
+    from services.protocol.terminal_image_delivery import _failed
+    author = message.get("author") or {}
+    role = author.get("role")
+    if role in {"user", "system", "developer"}:
+        return False
+    recipient = message.get("recipient", "all")
+    return (contains_image_choice_asset(message) or _failed(message) or _failed(message.get("metadata") or {})
+            or role == "tool" and author.get("name") != "web.run"
+            or role == "assistant" and recipient not in {"all", "web.run"}
+            or role == "assistant" and (message.get("content") or {}).get("content_type") == "code"
+            and recipient != "web.run")
+
+
+def _buffer_choice_turn(backend, payloads):
+    """只在尚未开始生产的首轮暂存少量事件；正常生图立即恢复原始流。"""
+    from services.protocol.final_image import FinalImageTracker
+    from services.protocol.image_delivery import ImageDeliveryEvidence
+
+    tracker, evidence = FinalImageTracker(), ImageDeliveryEvidence()
+    buffered, total = [], 0
+    active, done = True, False
+    encoding_preamble = False
+    try:
+        for value in payloads:
+            if not active:
+                yield value
+                continue
+            buffered.append(value)
+            total += len(value.encode("utf-8"))
+            reason = ""
+            if total > _CHOICE_BUFFER_BYTES or len(buffered) > _CHOICE_BUFFER_EVENTS:
+                active = False
+                reason = "buffer_limit"
+            elif value == "[DONE]":
+                done = True
+            elif value in ("v1", '"v1"'):
+                # supported_encodings=v1的声明帧不是消息，不能使已完成选择题失去续答资格。
+                encoding_preamble = True
+            else:
+                try:
+                    event = json.loads(value)
+                    if not isinstance(event, dict):
+                        raise ValueError("invalid event")
+                    tracker.update(event)
+                    evidence.observe(tracker.current, tracker.conversation_id)
+                    if _choice_work_started(tracker.current) or event.get("type") == "image_review_started":
+                        active = False
+                        reason = "production_or_failure_seen"
+                except (ValueError, TypeError):
+                    active = False
+                    reason = "unsupported_frame"
+            if evidence.invalid:
+                active = False
+                reason = "invalid_evidence"
+            if not active:
+                logger.info({"event": "image_choice_buffer_bypassed", "reason": reason,
+                             "event_count": len(buffered), "buffer_bytes": total,
+                             "v1_preamble_seen": encoding_preamble})
+                yield from buffered
+                buffered.clear()
+                # 后续不再保留任何首轮解析状态，常规大图流没有额外累积。
+                tracker, evidence = None, None
+    except Exception:
+        yield from buffered
+        raise
+    finally:
+        close = getattr(payloads, "close", None)
+        if callable(close):
+            close()
+    if active and done:
+        logger.info({"event": "image_choice_buffer_completed", "event_count": len(buffered),
+                     "buffer_bytes": total, "v1_preamble_seen": encoding_preamble})
+        return buffered, {"conversation_id": evidence.conversation_id,
+                          "messages": list(evidence.messages.values())}
+    yield from buffered
+    return None
+
+
+def _verified_choice_parent(backend, document):
+    from services.image_choice import image_choice_parent, looks_like_image_choice
+    from services.image_quota import ImageQuotaExceeded
+    from services.protocol.image_delivery import semantic_message
+    from services.protocol.terminal_image_delivery import _branch, _valid_id
+
+    cid, submitted = document.get("conversation_id"), backend._image_submitted_message_id
+    if not _valid_id(cid) or getattr(backend, "_image_readback_limit_error", None) is not None:
+        return None
+    messages = document.get("messages", [])
+    parent = image_choice_parent(document, cid, submitted)
+    if parent:
+        return parent
+    # 不伪造SSE里没有的user；仅针对明确终态选择题读取一次同CID核实。
+    if (not messages or any(m.get("author", {}).get("role") == "user" for m in messages)
+            or not looks_like_image_choice(messages[-1])):
+        return None
+    remaining = backend._image_delivery_deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        snapshot = backend._get_conversation(cid, timeout_secs=min(3.0, remaining))
+        parent = image_choice_parent(snapshot, cid, submitted)
+        branch = _branch(snapshot) if parent else None
+        actual = {m["id"]: m for m in branch or []}
+        if parent and all(m["id"] in actual and semantic_message(actual[m["id"]]) == semantic_message(m)
+                          for m in messages):
+            return parent
+    except ImageQuotaExceeded as exc:
+        # 将本次GET冷却传回既有读回流程，避免它在身份核实失败后立即再次查询。
+        backend._image_readback_limit_error = exc
+        return None
+    except Exception:
+        # 429、超时及未知快照都只能保持原轮次，不得追加有副作用的POST。
+        return None
+    return None
 
 
 def stream_webimage_conversation(backend, prompt, model, images):
@@ -235,9 +380,55 @@ def stream_webimage_conversation(backend, prompt, model, images):
     try:
         backend._report_progress("generating")
         backend._image_delivery_deadline = time.monotonic() + timeout
-        yield from transport.generate(transport.payload(prompt, model, references), requirements, conduit, timeout)
+        initial = transport.generate(transport.payload(prompt, model, references), requirements, conduit, timeout)
+        candidate = yield from _buffer_choice_turn(backend, initial)
+        if candidate is None:
+            return
+        buffered, document = candidate
+        parent = _verified_choice_parent(backend, document)
+        continuation_guard = getattr(backend, "_image_continuation_guard", None)
+        if (not parent or getattr(backend, "_webimage_auto_choice_attempted", False) is True
+                or not callable(continuation_guard)):
+            reason = "no_verified_choice" if not parent else "already_attempted" if getattr(backend, "_webimage_auto_choice_attempted", False) is True else "guard_unavailable"
+            logger.info({"event": "image_choice_not_continued", "reason": reason})
+            yield from buffered
+            return
+        from services.image_choice import IMAGE_AUTO_CHOICE_PROMPT
+        # 首轮已经提交；从这里起任何失败都不能向外伪装成可换号的生成前失败。
+        backend._webimage_auto_choice_attempted = True
+        cid = document["conversation_id"]
+        continuation_guard(cid)
+        remaining = backend._image_delivery_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ImageGenerationTimeoutError("图片自动选择已超过原请求期限，未追加生成请求。")
+        continuation = WebImageConversationTransport(backend)
+        # 续答是新的用户消息，必须重新取得本轮Sentinel凭证，不能复用已提交首轮的握手。
+        continuation_requirements = backend._get_chat_requirements()
+        remaining = backend._image_delivery_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ImageGenerationTimeoutError("图片自动选择握手已超过原请求期限，未追加生成请求。")
+        conduit = continuation.prepare(IMAGE_AUTO_CHOICE_PROMPT, continuation_requirements, model,
+                                       conversation_id=cid, parent_message_id=parent, timeout=min(60.0, remaining))
+        remaining = backend._image_delivery_deadline - time.monotonic()
+        if remaining <= 0:
+            raise ImageGenerationTimeoutError("图片自动选择已超过原请求期限，未追加生成请求。")
+        for attr in ("_image_observed_evidence", "_image_completion_receipt", "_image_checkpoint_context"):
+            if hasattr(backend, attr):
+                delattr(backend, attr)
+        backend._image_quota_prompt = IMAGE_AUTO_CHOICE_PROMPT
+        logger.info({"event": "image_choice_auto_continuation", "conversation_id": cid})
+        yield from continuation.generate(continuation.payload(IMAGE_AUTO_CHOICE_PROMPT, model, references),
+                                         continuation_requirements, conduit, remaining)
     except RequestException as exc:
+        if (getattr(backend, "_webimage_generation_sent", False) is True
+                and getattr(exc, "before_generation_submit", False) is True):
+            exc.before_generation_submit = False
         # SSE 队列里的墙钟超时是通用 RequestException(code=28)，不总是 Timeout 子类。
         if isinstance(exc, Timeout) or getattr(exc, "code", None) == 28:
             raise ImageGenerationTimeoutError(f"ChatGPT 普通会话生图超时（{timeout} 秒），未重复提交生成请求。") from exc
+        raise
+    except Exception as exc:
+        if (getattr(backend, "_webimage_generation_sent", False) is True
+                and getattr(exc, "before_generation_submit", False) is True):
+            exc.before_generation_submit = False
         raise

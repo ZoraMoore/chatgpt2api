@@ -26,7 +26,7 @@ class LogServiceTest(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_list_reads_newest_entries_across_rotated_files(self) -> None:
-        service = LogService(self.path, max_bytes=240, backup_count=8)
+        service = LogService(self.path, max_bytes=300, backup_count=8)
         for index in range(12):
             service.add("call" if index % 2 == 0 else "account", f"item-{index}")
 

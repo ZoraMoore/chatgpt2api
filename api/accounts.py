@@ -12,7 +12,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 from services.auth_service import auth_service
 
@@ -70,6 +70,15 @@ class AccountExportRequest(BaseModel):
 
 
 class AccountUpdateRequest(BaseModel):
+    @field_validator("image_priority", "image_priority_mode", mode="before")
+    @classmethod
+    def reject_null_image_policy(cls, value):
+        if value is None:
+            raise ValueError("生图优先级字段不能为null")
+        return value
+
+    image_priority: StrictInt | None = Field(default=None, ge=0, le=1000000)
+    image_priority_mode: Literal["auto", "manual"] | None = None
     access_token: str = ""
     type: str | None = None
     status: str | None = None
@@ -398,10 +407,13 @@ def create_router() -> APIRouter:
         access_token = str(body.access_token or "").strip()
         if not access_token:
             raise HTTPException(status_code=400, detail={"error": "access_token is required"})
-        updates = {key: value for key, value in {"type": body.type, "status": body.status, "quota": body.quota, "proxy": body.proxy}.items() if value is not None}
+        updates = {key: value for key, value in {"type": body.type, "status": body.status, "quota": body.quota, "proxy": body.proxy, "image_priority": body.image_priority, "image_priority_mode": body.image_priority_mode}.items() if value is not None}
         if not updates:
             raise HTTPException(status_code=400, detail={"error": "还没有检测到改动，请修改后再保存"})
-        account = account_service.update_account(access_token, updates)
+        try:
+            account = account_service.update_account(access_token, updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from None
         if account is None:
             raise HTTPException(status_code=404, detail={"error": "account not found"})
         return {"item": account, "items": account_service.list_accounts()}

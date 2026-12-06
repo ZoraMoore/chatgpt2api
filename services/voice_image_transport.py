@@ -345,6 +345,8 @@ class VoiceImageSession:
                     if self.fatal or self.stop.is_set() or time.monotonic() >= self.deadline:
                         raise self.fatal or VoiceImageError("connection_failed")
                     # 传输报错时也不能重发；远端可能已经接收。与 close 共用锁，禁止停止后提交。
+                    from services.image_submission import guard_image_submission
+                    guard_image_submission(self.backend)
                     self.sent = True
                     self._stage("submitting")
                     self.diagnostics["text_submissions"] = 1
@@ -371,8 +373,11 @@ class VoiceImageSession:
             self._error("deadline_exceeded", "session_deadline")
             self._emit(self.fatal)
         except Exception as exc:
-            self._error(exc.code if isinstance(exc, VoiceImageError) else "connection_failed", "session_loop", exc)
-            self._emit(self.fatal)
+            if getattr(exc, "before_generation_submit", False) is True:
+                self._emit(exc)
+            else:
+                self._error(exc.code if isinstance(exc, VoiceImageError) else "connection_failed", "session_loop", exc)
+                self._emit(self.fatal)
         finally:
             self.stop.set()
             self._stage("closing")

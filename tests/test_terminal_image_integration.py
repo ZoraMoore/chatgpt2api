@@ -87,7 +87,7 @@ class TerminalImageIntegrationTests(unittest.TestCase):
         backend._resolve_image_urls.assert_called_once_with(CID, [], ["file-final"])
         backend.resolve_conversation_image_urls.assert_not_called()
         backend.download_final_sandbox_images.assert_not_called()
-        backend._get_conversation.assert_called_once()
+        backend._get_conversation.assert_not_called()
 
     def test_terminal_python_file_uses_its_own_message_id(self):
         backend = self.backend(history(post=True))
@@ -131,17 +131,26 @@ class TerminalImageIntegrationTests(unittest.TestCase):
     def test_readback_missing_known_tool_work_cannot_recover_old_image(self):
         rows = history(post=True)
         backend = self.backend(rows)
+        # 直播确实截断在最终回复前，才能验证读回缺少已观察工具时拒绝交付。
+        backend.stream_conversation.return_value = iter([
+            *(json.dumps({"conversation_id": CID, "message": row}) for row in rows[:-1]), "[DONE]"])
         backend._get_conversation.return_value["messages"] = [rows[0], rows[1], rows[2], rows[-1]]
         with self.assertRaises(ImageGenerationError):
             self.run_result(backend)
         backend._resolve_image_urls.assert_not_called()
         backend.download_final_sandbox_images.assert_not_called()
+        self.assertEqual(4, backend._get_conversation.call_count)
+        self.assertTrue(all(call.args == (CID,) and 0 < call.kwargs["timeout_secs"] <= 3.0
+                            for call in backend._get_conversation.call_args_list))
+        # 补查只重读原会话，不重新发起生成。
+        backend.stream_conversation.assert_called_once()
 
     def test_readback_missing_late_unanswered_tool_call_cannot_recover_old_image(self):
         rows = history()
         late = call("late-call")
         late["status"] = "in_progress"
-        backend = self.backend([*rows, late])
+        # 最终回复从未到达，且最后一次工具调用仍未完成。
+        backend = self.backend([*rows[:-1], late])
         backend._get_conversation.return_value["messages"] = rows
         with self.assertRaises(ImageGenerationError):
             self.run_result(backend)

@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 
-from services.protocol.terminal_image_delivery import _branch, _input_assets, _valid_id, _failed, _POINTER
+from services.protocol.terminal_image_delivery import _branch, _input_assets, _valid_id, _failed, _successful, _POINTER
 
 
 def delivery_context(backend, request) -> dict:
@@ -252,6 +252,26 @@ def receipt_matches(receipt, document, submitted_id: str) -> bool:
     return False
 
 
+def _non_work_reasoning_message(message: dict, *, complete: bool) -> bool:
+    """纯摘要不改变已完成的图片工作；进行中、失败和夹带产物的消息仍需重验。"""
+    author = message.get("author") or {}
+    content = message.get("content") or {}
+    metadata = message.get("metadata") or {}
+    if (author.get("role") != "assistant" or message.get("recipient", "all") != "all"
+            or message.get("channel") not in (None, "analysis")
+            or content.get("content_type") not in {"thoughts", "reasoning_recap"}
+            or _failed(message) or _failed(metadata)
+            or complete and not _successful({**message, "metadata": metadata})
+            or not isinstance(content.get("parts", []), list)
+            or any(not isinstance(part, str) for part in content.get("parts", []))
+            or metadata.get("attachments") or metadata.get("image_gen_title")
+            or metadata.get("async_task_type") == "image_gen"):
+        return False
+    serialized = json.dumps({"content": content, "metadata": metadata}, ensure_ascii=False).lower()
+    return not any(marker in serialized for marker in (
+        '"asset_pointer"', "sediment://", "file-service://", "sandbox:/mnt/data/", "data:image/"))
+
+
 class ImageDeliveryEvidence:
     def __init__(self):
         self.messages = {}
@@ -283,8 +303,16 @@ class ImageDeliveryEvidence:
             return
         prior = self.messages.get(mid)
         if prior is None or semantic_message(prior) != semantic_message(message):
+            # 完成标记之后仍可能收到已结束的思考摘要；它们不代表新工具或新产物。
+            # 同ID的旧消息也必须是摘要，避免把已观察的工作改写成摘要而抹掉证据。
+            preserve_completion = (self.completed_final is not None
+                and _non_work_reasoning_message(message, complete=True)
+                and (prior is None or _non_work_reasoning_message(prior, complete=False)))
             self.revision += 1
-            self.completed_final = None
+            if preserve_completion:
+                self.completion_revision = self.revision
+            else:
+                self.completed_final = None
         self.sizes[mid] = size
         # 同一消息更新原位；重复旧快照不能改变当前分支顺序或抹去完成证明。
         self.messages[mid] = copy.deepcopy(message)

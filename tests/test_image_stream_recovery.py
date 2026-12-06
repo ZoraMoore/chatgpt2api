@@ -104,7 +104,9 @@ class RecoveryAccountingTests(unittest.TestCase):
         self.assertEqual(png, base64.b64decode(result.data[0]['b64_json']))
         factory.assert_called_once_with(access_token='original-synthetic-token')
         accounts.get_available_access_token.assert_called_once()
-        accounts.mark_image_result.assert_called_once_with('original-synthetic-token', True)
+        accounts.mark_image_result.assert_called_once_with('original-synthetic-token', True,
+            generation_id=backend._image_generation_id, not_consumed=False)
+        self.assertEqual(backend._image_generation_id, accounts.get_available_access_token.call_args.kwargs['generation_id'])
         backend.close.assert_called_once()
         self.assertEqual(1, server.post_count)
         self.assertTrue(server.peer_closed.wait(.3))
