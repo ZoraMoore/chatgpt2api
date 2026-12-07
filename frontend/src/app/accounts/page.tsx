@@ -132,6 +132,12 @@ function AccountsContent() {
   const reducedMotion = useReducedMotion();
   const mounted = useRef(true);
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const ownershipSummary = useMemo(() => ({
+    enabled: accounts.some((a) => a.cross_site_check && a.cross_site_check !== "disabled"),
+    duplicate: accounts.filter((a) => a.cross_site_duplicate).length,
+    blocked: accounts.filter((a) => a.cross_site_blocked).length,
+    unavailable: accounts.some((a) => a.cross_site_check === "unavailable"),
+  }), [accounts]);
   const [models, setModels] = useState<Model[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -248,7 +254,7 @@ function AccountsContent() {
   const summary = useMemo(
     () => ({
       total: accounts.length,
-      active: accounts.filter((item) => item.status === "正常").length,
+      active: accounts.filter((item) => item.status === "正常" && !item.cross_site_blocked).length,
       limited: accounts.filter((item) => item.status === "限流").length,
       abnormal: accounts.filter((item) => item.status === "异常").length,
       disabled: accounts.filter((item) => item.status === "禁用").length,
@@ -473,6 +479,16 @@ function AccountsContent() {
           />
         </div>
       </header>
+      {ownershipSummary.enabled && (
+        <Card className="px-4 py-3 text-sm" role="status" aria-live="polite" data-cross-site-summary>
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="outline">跨站账号检查</Badge>
+            <span>检测到 {ownershipSummary.duplicate} 条重复账号，优先归测试站。</span>
+            {ownershipSummary.blocked > 0 && <span className="text-amber-600 dark:text-amber-400">本站暂停分配 {ownershipSummary.blocked} 条账号及刷新其凭据。</span>}
+            {ownershipSummary.unavailable && <span className="text-destructive">对站数据暂不可读，主站暂停新分配，恢复读取后自动复查。</span>}
+          </div>
+        </Card>
+      )}
 
       <div className="pool-stats grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         {cards.map((card, index) => (
@@ -827,6 +843,13 @@ function AccountsContent() {
                           <span className="size-1.5 rounded-full bg-current" />
                           {account.status}
                         </span>
+                        {account.cross_site_check && account.cross_site_check !== "disabled" && (
+                          <div className="mt-1" data-account-ownership data-owner={account.account_owner_site}>
+                            <Badge variant="outline">
+                              {account.cross_site_check !== "ok" ? "归属检查不可用" : account.cross_site_duplicate ? "跨站重复 · 归属测试站" : account.account_owner_site === "test" ? "归属测试站" : "归属主站"}
+                            </Badge>
+                          </div>
+                        )}
                       </td>
                       <td className="whitespace-nowrap tabular-nums">
                         <span className="font-medium">{account.image_priority ?? "—"}</span>
@@ -850,7 +873,7 @@ function AccountsContent() {
                       </td>
                       <td className="whitespace-nowrap tabular-nums">
                         <span className="inline-block rounded-md border border-blue-500/15 bg-blue-500/5 px-2 py-1 text-blue-600 dark:text-blue-400">
-                          实际可用 {quota.available}
+                          实际可用 {account.cross_site_blocked ? 0 : quota.available}
                         </span>
                         <span className="mt-1.5 block text-[10px] text-muted-foreground"
                           title={quota.usedLabel === "未知" ? "缺少完整周期用量基线，保留现有可用额度，不能把已用量当成零。" : undefined}>

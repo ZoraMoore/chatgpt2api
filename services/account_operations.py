@@ -96,6 +96,8 @@ class AccountOperations:
             code = ""
             if account is None:
                 code = "account_removed"
+            elif account.get("cross_site_blocked"):
+                code = "test_site_priority" if account.get("cross_site_duplicate") else "peer_unavailable"
             elif self.accounts.is_sub2api_managed(account):
                 code = "sub2api_managed"
             elif not account.get("refresh_token"):

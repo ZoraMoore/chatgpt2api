@@ -677,6 +677,15 @@ def sync_source_access_tokens(server: dict) -> dict:
         if result.get("status") != "authenticated":
             raise Sub2APISessionError("AUTO_LOGIN_REQUIRED", "请配置管理员 2FA 密钥", status_code=409)
         sources = result.get("accounts", [])
+        policy = getattr(account_service, "_site_ownership", None)
+        if policy is not None and policy.role == "main":
+            blocked = {
+                _clean(a.get("sub2api", {}).get("id"))
+                for a in account_service.list_accounts()
+                if a.get("cross_site_blocked") and isinstance(a.get("sub2api"), dict)
+                and a["sub2api"].get("server_id") == server["id"]
+            }
+            sources = [item for item in sources if _clean(item.get("id")) not in blocked]
         if len(sources) > 1000:
             raise Sub2APISessionError("SOURCE_TOO_LARGE", "自动同步每个连接最多 1000 个账号，请按分组拆分", status_code=400)
         if not sources:

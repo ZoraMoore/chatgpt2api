@@ -1,6 +1,6 @@
 # chatgpt2api 统一功能开发文档
 
-最近维护：2026-12-07（北京时间）。维护基线：测试站最新源码的 GitHub 发布副本，包含尚未进入线上运行镜像的图片存储与图像空间修复。源码发布不表示生产或测试实例已经部署。
+最近维护：2026-12-07（北京时间）。维护基线：测试站最新源码的 GitHub 发布副本，已补齐跨站账号归属后端和配套前端。两站已部署归属及临时图片交付逻辑；图像空间清理另含尚未部署的工作区修复，源码发布与线上部署分别管理。
 
 本文面向后续开发、排障和交接，统一记录本项目的模块、功能、接口及开发约束。源码定位使用“文件 / 类或函数 / 行号”；行号是本次核对位置，修改后需同步维护。运行配置、账号数量、模型可用性、镜像和测试结果会变化，不把历史发布记录当作当前运行结论。
 
@@ -98,7 +98,8 @@ flowchart TD
 | 管理入口 | [api/accounts.py](../api/accounts.py)、[api/system.py](../api/system.py) | 账号、密钥、配置、外部来源、图片和备份等管理接口 |
 | 鉴权 | [api/support.py](../api/support.py) `require_identity:31`、[services/auth_service.py](../services/auth_service.py) | Bearer 密钥解析、管理员/用户权限、普通密钥哈希存储和撤销 |
 | 配置 | [services/config.py](../services/config.py) `ConfigStore:350` | 默认值、环境覆盖、规范化、持久化、存储后端创建 |
-| 账号池 | [services/account_service.py](../services/account_service.py) `AccountService:65` | 账号标准化、凭据刷新、候选选择、并发槽、额度和运行统计 |
+| 账号池 | [services/account_service.py](../services/account_service.py) `AccountService:66` | 账号标准化、凭据刷新、候选选择、并发槽、额度和运行统计 |
+| 跨站账号归属 | [services/cross_site_account_ownership.py](../services/cross_site_account_ownership.py) | 只读对站身份摘要、测试站优先、主站新调度与刷新阻断；通过环境角色区分站点 |
 | 账号批量操作 | [services/account_operations.py](../services/account_operations.py)、[api/account_operations.py](../api/account_operations.py) | 不透明账号引用、偏好更新、异步刷新作业 |
 | OAuth 与网页会话 | [services/oauth_login_service.py](../services/oauth_login_service.py)、[services/openai_oauth.py](../services/openai_oauth.py)、[services/web_session.py](../services/web_session.py) | OAuth 开始/完成、令牌交换、Session 导入及会话信息处理 |
 | CPA | [services/cpa_service.py](../services/cpa_service.py) | CPA 连接配置、远程文件列表、选中账号导入和进度 |
@@ -121,7 +122,7 @@ flowchart TD
 | JSON 快照 | [services/storage/json_snapshot.py](../services/storage/json_snapshot.py) | 有界记录缓存、原子替换和同步落盘；减少重复编码及锁竞争 |
 | 图片与存储 | [services/image_service.py](../services/image_service.py)、[services/image_storage_service.py](../services/image_storage_service.py)、[services/image_tags_service.py](../services/image_tags_service.py) | 图片文件、缩略图、WebDAV、索引、标签、压缩和删除 |
 | 上游图像空间 | [services/image_space_service.py](../services/image_space_service.py)、[api/image_space.py](../api/image_space.py) | 先扫描预览，再按确认快照清理；处理账号占用和定期清理 |
-| 可编辑文件任务 | [services/editable_file_task_service.py](../services/editable_file_task_service.py) `EditableFileTaskService:86` | PPT/PSD 异步生成、状态文件、下载路径和重启中断标记 |
+| 可编辑文件任务 | [services/editable_file_task_service.py](../services/editable_file_task_service.py) `EditableFileTaskService:87` | PPT/PSD 异步生成、状态文件、下载路径和重启中断标记 |
 | 文本缓存与审核 | [services/protocol/chat_completion_cache.py](../services/protocol/chat_completion_cache.py)、[services/content_filter.py](../services/content_filter.py) | 文本消息规范化、缓存/同请求合并、敏感词和外部 AI 审核 |
 | 代理与协议辅助 | [services/proxy_service.py](../services/proxy_service.py)、[services/browser_sentinel.py](../services/browser_sentinel.py)、[services/egress_timezone.py](../services/egress_timezone.py)、[utils/](../utils/) | 账号/全局代理、clearance、Sentinel、出口时区与浏览器指纹 |
 | 日志与交付跟踪 | [services/log_service.py](../services/log_service.py) `LoggedCall:332`、[services/image_delivery_trace.py](../services/image_delivery_trace.py) | 业务成功/失败记录、流式响应包装、内部字段清理及交付观测 |
@@ -221,6 +222,18 @@ stateDiagram-v2
 临时 URL 有效期为 3600 秒；过期访问返回 404 并删除文件，后续保存和每 30 分钟清理任务也清除过期文件。临时图片下载使用 `Cache-Control: no-store, max-age=0`，缩略图入口拒绝临时路径。图库扫描、统计及重新开启开关均不会导入临时交付目录。此开关保留已有图库、任务与业务日志。详见 [图片管理关闭契约](image-management-disabled.md)。
 
 图像空间扫描保留完整文件名，限制长度为 64 KiB；非字符串、超限和不完整分页按异常处理。删除仍先预览后确认：只有逐项结果完整、标识唯一且对应当前批次、错误仅为 409 冲突时，才容忍上游顶层失败并重查；其他错误停止当前账号，不能把不完整响应当成成功。
+
+### 4.8 两站重复账号检测与测试站优先
+
+两站保留各自记录、凭据和原状态，通过只读对站账号文件动态计算归属，不搬迁或删除重复账号。稳定用户身份与工作区共同匹配；不能只凭轮换 token、共享工作区 ID 或裸邮箱认定重复。
+
+- `CHATGPT2API_SITE_ROLE=main/test` 启用策略；未配置有效角色时按独立站运行。`CHATGPT2API_PEER_ACCOUNTS_FILE` 为固定绝对路径，需将对站账号目录以只读方式挂载，避免原子替换文件后读到陈旧 inode。不要共享可写账号或额度账本目录。
+- 重复账号归测试站。测试站记录异常、限流或禁用时仍保留其归属，主站不自动抢回；主站原 status 保持。身份不完整或对站读取失败时，主站停止新的分配；只读快照恢复后自动复查。
+- 主站同时过滤新图片、文本、PPT/PSD 任务、账号自动检查/续期、手动凭据刷新、重新登录和上游图像空间自动清理。来源自动同步跳过本地已知的对站归属账号，避免争用刷新凭据；既有原账号、原会话的只读续查仍保留。
+- 管理列表及导入返回实时派生 `cross_site_duplicate`、`account_owner_site`、`cross_site_blocked`、`cross_site_check`、`cross_site_reason`；这些不是客户端可覆盖的持久化状态。归属为 `main/test/standalone`，检查状态为 `ok/disabled/unavailable`。
+- 账号页显示重复数、归属及阻断说明，剩余额度排除本站被阻断记录。原始总账号和正常/异常/禁用计数保留；统计另提供 `schedulable_accounts`、`cross_site_duplicate` 和 `cross_site_blocked`。
+
+入口见 [跨站归属专项说明](cross-site-account-ownership.md)。`tests/test_cross_site_account_ownership.py` 覆盖稳定身份、工作区差异、状态保留、失败关闭、新调度与刷新阻断、旧会话读取及自动清理。HTTP 方法与路径数量不变；此发布不会自动配置其他部署的角色或对站挂载。
 
 <a id="contracts"></a>
 ## 5. 接口公共约定与关键契约
@@ -380,6 +393,8 @@ curl --fail-with-body "$DEV_API_BASE/api/image-tasks/dev-image-example-001/resum
 | `CHATGPT2API_BASE_URL` | 图片/文件返回地址基础 URL |
 | `CHATGPT2API_IMAGE_TRANSPORT` | 尚未保存全局模式时的后备值 |
 | `CHATGPT2API_IMAGE_WORKER_LIMIT` | 进程内图片工作线程，默认 40 |
+| `CHATGPT2API_SITE_ROLE` | 可选 main/test；未设置有效角色时不启用跨站归属 |
+| `CHATGPT2API_PEER_ACCOUNTS_FILE` | 对站账号 JSON 固定绝对路径；仅从只读挂载读取，启用主站策略但读取失败时阻断新分配 |
 | `CHATGPT2API_SENTINEL_SOCKET` | 可选的本机浏览器校验 socket；设置后启用相应分支，需要匹配的外部服务及网页会话。入口见 `services/browser_sentinel.py` |
 | `CHATGPT2API_LOG_MAX_BYTES` / `CHATGPT2API_LOG_BACKUP_COUNT` | 日志轮转，默认 256 MiB / 4 个备份 |
 | `STORAGE_BACKEND` / `DATABASE_URL` | 账号和访问密钥存储；默认 JSON，可选 SQL 后端 |
@@ -516,6 +531,7 @@ uv run python -m unittest discover -s tests -p 'test_image_transport_entrypoints
 | 普通会话或新型号 | `test_webimage_conversation_transport.py`、`test_webimage_26.py`、`test_web_image_protocol.py` |
 | 终态和文件交付 | `test_terminal_image_delivery.py`、`test_terminal_image_integration.py`、`test_final_image_download_recovery.py`、`test_production_delivery_regressions.py` |
 | 流读取和恢复 | `test_image_stream_recovery.py`、`test_image_stream_liveness.py`、`test_final_snapshot_settle.py` |
+| 跨站归属 | `test_cross_site_account_ownership.py`，使用合成身份、隔离对站文件验证筛选、凭据保护与派生字段 |
 | 调度和额度 | `test_image_quota_ledger.py`、`test_image_quota_local_budget.py`、`test_image_account_policy.py`、`test_image_preflight_budget.py`、`test_account_storage_atomic.py` |
 | 限流与后台恢复 | `test_background_readback_backoff.py`、`test_readback_throttle_fix.py`、`test_image_submission_gate.py` |
 | 图库关闭与临时交付 | `test_image_management_disabled.py`；使用合成图片、空数据和断网隔离验证 |
@@ -554,7 +570,7 @@ python3 -m json.tool /tmp/chatgpt2api-openapi-dev.json > /dev/null
 <a id="boundaries"></a>
 ## 11. 当前边界与专项参考
 
-- 本文基于测试站最新源码发布副本；GitHub 提交、服务器源码目录与实际运行容器需要分别核对。当前源码包含图片管理关闭与图像空间修复，不能据此认定它们已部署。
+- 本文基于测试站最新源码发布副本。跨站归属与图片管理关闭交付已在两站运行；图像空间清理仍有未部署工作区修复。GitHub 提交、服务器源码和运行镜像需要分别核对，不能把源码上传当作部署。
 - 自动接口文档列出结构，但业务描述和响应模型覆盖不完整；最终以适配层和回归样本验证契约。
 - 任务队列、后台调度和部分状态为进程内实现，重启和多实例行为有边界。
 - 公开 Dockerfile 从锁定依赖构建后端；前端静态资源需要单独构建。网络和平台依赖仍需在目标环境验证。
@@ -836,6 +852,7 @@ python3 -m json.tool /tmp/chatgpt2api-openapi-dev.json > /dev/null
 
 | 日期（北京时间） | 模块/变更 | 同步章节 | 验证与边界 |
 | --- | --- | --- | --- |
+| 2026-12-07 | 补齐跨站账号归属后端、角色配置、调度/刷新/文件及清理阻断和前端归属展示；同步测试站最新源码 | 3、4.8、6.3、10、11、15；README 与专项说明 | 223 项后端定向回归通过；前端源码与同会话刚通过的 77 项测试版本哈希一致，复用该验证。源码一致性、Python AST、OpenAPI、敏感值、文档及 Compose 检查通过；仅推送源码，未重新部署或发起真实上游生成。 |
 | 2026-12-07 | 将测试站最新源码同步到 GitHub main：账号优先级与额度账本、预检和 JSON 锁争用、限流恢复与终态交付、临时图片交付及图像空间修复；保留公开构建与文档脱敏 | 3、4.3–4.7、7、10、11、14、15；README | 191 项 Python 定向回归、77 项前端测试通过；207 个 Python 文件 AST、91 项接口、源码一致性、敏感信息、文档链接/命令与 Compose 检查通过。仅发布源码，未更新线上实例；未执行完整镜像重建或真实上游生图。 |
 | 2026-12-07 | 整理 GitHub 发布副本：同步当前应用与前端源码、统一开发文档及维护规范；公开构建配置和历史文档脱敏 | 9.3、11、15；README、AGENTS | 44 项 Python 定向回归通过；150 个 Python 文件 AST、91 项接口、敏感值比对、文档链接、示例命令及 Compose 语法检查通过。旧前端扩展脚本测试 4 通过、3 失败（DOM mock 缺少 hasAttribute、旧 session-import chunk 定位失效），未在本次上传中修复。真实上游生成与完整镜像重建未执行；推送状态以本次交付为准。 |
 | 2026-12-07 | 建立统一功能开发文档、README 入口与 AGENTS 同步要求；补充账号迁移不含普通用户密钥的边界 | 全文 | 91 个接口的方法/路径/权限与源码核对；路径转换器规范化后与运行 OpenAPI 一致；本地链接、源码符号、8 段 Bash 示例语法和文档格式检查通过。独立阅读审查覆盖 8 个开发问题。未执行真实生成、部署或完整业务回归。 |

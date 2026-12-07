@@ -58,6 +58,7 @@ def _editable_access_token() -> str:
         item for item in account_service.list_accounts()
         if _clean(item.get("access_token"))
            and item.get("status") not in {"禁用", "异常"}
+           and not item.get("cross_site_blocked")
            and account_service._account_matches_any_plan_type(item, EDITABLE_FILE_PLAN_TYPES)
     ]
     if not accounts:

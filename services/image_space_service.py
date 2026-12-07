@@ -256,6 +256,7 @@ class ImageSpaceService:
         try:
             for account in self.accounts.list_accounts():
                 if (account.get("image_cleanup_enabled") is not True or account.get("source_type") == "adobe"
+                        or account.get("cross_site_blocked")
                         or account.get("status") == "禁用" or account.get("image_inflight", 0)
                         or float(account.get("image_cleanup_next_at") or 0) > now):
                     continue
@@ -271,7 +272,7 @@ class ImageSpaceService:
                                 if (created := image_created_at(item)) is not None and created < now - 7 * 86400}
                     # 扫描期间可能关闭开关、删号或开始生图，提交删除前再次核实当前状态。
                     current = next((a for a in self.accounts.list_accounts() if account_ref(a) == ref), None)
-                    if (not current or current.get("image_cleanup_enabled") is not True
+                    if (not current or current.get("cross_site_blocked") or current.get("image_cleanup_enabled") is not True
                             or current.get("status") == "禁用" or current.get("image_inflight", 0)):
                         operations.save_state(ref, {"image_cleanup_last_status": "skipped"})
                         continue
@@ -288,7 +289,7 @@ class ImageSpaceService:
 
     def choices(self):
         return [{"id": account_ref(a), "label": account_label(a), "type": a.get("type", "")}
-                for a in self.accounts.list_accounts() if a.get("source_type") != "adobe"]
+                for a in self.accounts.list_accounts() if a.get("source_type") != "adobe" and not a.get("cross_site_blocked")]
 
     def _prune(self):
         for key, job in list(self.jobs.items()):
@@ -316,7 +317,7 @@ class ImageSpaceService:
                 or any(not isinstance(ref, str) or not re.fullmatch(r"[a-f0-9]{64}", ref) for ref in refs)):
             raise ImageSpaceError("账号选择范围无效，请重新选择")
         available = {account_ref(a): a for a in self.accounts.list_accounts()
-                     if a.get("source_type") != "adobe"}
+                     if a.get("source_type") != "adobe" and not a.get("cross_site_blocked")}
         # 全选只展开受理时存在的账号，后续新增账号不能进入这次确认过的快照。
         refs = list(available) if all_accounts else list(dict.fromkeys(refs))
         if not refs or any(ref not in available for ref in refs):

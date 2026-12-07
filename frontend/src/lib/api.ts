@@ -17,6 +17,11 @@ export type ImageStorageSettings = {
 };
 
 export type Account = {
+  cross_site_duplicate?: boolean;
+  account_owner_site?: "main" | "test" | "standalone";
+  cross_site_blocked?: boolean;
+  cross_site_check?: "ok" | "disabled" | "unavailable";
+  cross_site_reason?: string;
   access_token: string;
   account_ref?: string;
   name?: string;
@@ -122,6 +127,7 @@ type AccountMutationResponse = {
   skipped?: number;
   removed?: number;
   refreshed?: number;
+  skipped_cross_site?: number;
   relogined?: number;
   errors?: Array<{ access_token: string; error: string }>;
 };
@@ -129,6 +135,7 @@ type AccountMutationResponse = {
 export type AccountRefreshResponse = {
   items: Account[];
   refreshed: number;
+  skipped_cross_site?: number;
   relogined?: number;
   errors: Array<{ access_token: string; error: string }>;
 };

@@ -28,6 +28,7 @@ from services.log_service import (
     log_service,
 )
 from services.storage.base import StorageBackend
+from services.cross_site_account_ownership import CrossSiteAccountOwnership, OWNERSHIP_FIELDS
 from utils.helper import anonymize_token
 
 
@@ -89,6 +90,7 @@ class AccountService:
 
     def __init__(self, storage_backend: StorageBackend, *, image_ledger: ImageQuotaLedger | None = None):
         self.storage = storage_backend
+        self._site_ownership = CrossSiteAccountOwnership()
         self._lock = Lock()
         self._preflight_local = local()
         self._image_slot_wake = Event()
@@ -238,6 +240,16 @@ class AccountService:
             self.storage.save_accounts(list(loaded.values()))
         return loaded
 
+    def account_ownership(self, account: dict) -> dict:
+        policy = getattr(self, "_site_ownership", None)
+        if policy is None:
+            return {"cross_site_duplicate": False, "account_owner_site": "standalone", "cross_site_blocked": False,
+                    "cross_site_check": "disabled", "cross_site_reason": ""}
+        return policy.describe(account)
+
+    def account_scheduling_allowed(self, account: dict) -> bool:
+        return not self.account_ownership(account)["cross_site_blocked"]
+
     def _save_accounts(self) -> None:
         self.storage.save_accounts(list(self._accounts.values()))
 
@@ -352,6 +364,8 @@ class AccountService:
         if not access_token:
             return None
         normalized = dict(self._source_access_only(item))
+        for field in OWNERSHIP_FIELDS:
+            normalized.pop(field, None)
         normalized.pop("accessToken", None)
         normalized["access_token"] = access_token
         if str(normalized.get("type") or "").strip().lower() == "codex":
@@ -554,6 +568,8 @@ class AccountService:
 
     def _request_access_token_refresh(self, refresh_token: str, account: dict | None = None,
                                       *, request_deadline: float | None = None) -> dict[str, str]:
+        if account and not self.account_scheduling_allowed(account):
+            raise RuntimeError("account belongs to the test site; refresh blocked")
         from curl_cffi import requests
         from services.proxy_service import proxy_settings
 
@@ -746,6 +762,8 @@ class AccountService:
             resolved_token, account = self._get_account_for_token(access_token)
             if not account:
                 return access_token
+            if not self.account_scheduling_allowed(account):
+                return str(account.get("access_token") or access_token)
             if account["management_id"] != ref:
                 raise RuntimeError("account identity changed during token refresh")
             # 等待期间同账号已经轮换时，强制刷新也必须复用新凭据，避免重复消费refresh_token。
@@ -797,6 +815,11 @@ class AccountService:
 
     def _password_re_login_thread(self, access_token: str, email: str, password: str, event: str, progress_id: str | None = None) -> None:
         """密码重新登录线程入口"""
+        account = self.get_account(access_token)
+        if account and not self.account_scheduling_allowed(account):
+            if progress_id:
+                self.update_relogin_progress(progress_id, access_token, "error", "账号归属测试站，主站不执行重新登录")
+            return
         try:
             result = self._login_with_password(email, password)
             if result.get("ok"):
@@ -1166,6 +1189,7 @@ class AccountService:
                 if str(account.get("refresh_token") or "").strip()
                 and (token := str(account.get("access_token") or "").strip())
                 and self._token_needs_refresh(token, account=account)
+                and self.account_scheduling_allowed(account)
             ]
 
     def list_refresh_token_keepalive_tokens(self) -> list[str]:
@@ -1173,6 +1197,8 @@ class AccountService:
         due_items: list[tuple[datetime, str]] = []
         with self._account_lock():
             for account in self._accounts.values():
+                if not self.account_scheduling_allowed(account):
+                    continue
                 due_at = self._refresh_token_keepalive_due_at(account, now)
                 token = str(account.get("access_token") or "").strip()
                 if due_at is not None and token:
@@ -1182,8 +1208,11 @@ class AccountService:
 
     def keepalive_refresh_tokens(self, access_tokens: list[str]) -> dict[str, Any]:
         access_tokens = list(dict.fromkeys(token for token in access_tokens if token))
+        selected = [token for token in access_tokens if self.account_scheduling_allowed(self.get_account(token) or {})]
+        skipped_cross_site = len(access_tokens) - len(selected)
+        access_tokens = selected
         if not access_tokens:
-            return {"refreshed": 0, "errors": [], "items": self.list_accounts()}
+            return {"refreshed": 0, "skipped_cross_site": skipped_cross_site, "errors": [], "items": self.list_accounts()}
 
         refreshed = 0
         errors = []
@@ -1202,6 +1231,7 @@ class AccountService:
 
         return {
             "refreshed": refreshed,
+            "skipped_cross_site": skipped_cross_site,
             "errors": errors,
             "items": self.list_accounts(),
             "relogined": 0,
@@ -1358,6 +1388,7 @@ class AccountService:
                and self._account_matches_any_plan_type(item, plan_types)
                and self._account_matches_source_type(item, source_type)
                and (active_image_limit(item) or self._image_quota_view(item)["image_quota_available"] > 0)
+            and self.account_scheduling_allowed(item)
         ]
         return tokens
 
@@ -1681,6 +1712,7 @@ class AccountService:
                 if account.get("status") not in {"禁用", "异常"}
                    and (token := account.get("access_token") or "")
                    and token not in excluded
+                and self.account_scheduling_allowed(account)
             ]
             if not candidates:
                 return ""
@@ -1757,6 +1789,7 @@ class AccountService:
                 account["image_limit_restore_at"] = self._timestamp_to_iso(limit.get("restore_at")) if limit else ""
                 account["image_limit_occurred_at"] = self._timestamp_to_iso(limit.get("occurred_at")) if limit else ""
                 account["image_limit_next_check_at"] = self._timestamp_to_iso(limit.get("next_check_at")) if limit else ""
+                account.update(self.account_ownership(account))
                 result.append(account)
             return result
 
@@ -1767,6 +1800,7 @@ class AccountService:
                 for item in self._accounts.values()
                 if item.get("status") == "限流"
                    and (token := item.get("access_token") or "")
+                and self.account_scheduling_allowed(item)
             ]
 
     def list_normal_tokens(self) -> list[str]:
@@ -1776,6 +1810,7 @@ class AccountService:
                 for item in self._accounts.values()
                 if item.get("status") == "正常"
                    and (token := item.get("access_token") or "")
+                and self.account_scheduling_allowed(item)
             ]
 
     @staticmethod
@@ -2441,6 +2476,8 @@ class AccountService:
         self._preflight_timeout(request_deadline)
 
         _, existing_account = self._get_account_for_token(access_token)
+        if existing_account and not self.account_scheduling_allowed(existing_account):
+            return existing_account
         if existing_account and existing_account.get("status") == "禁用":
             return existing_account
         if self._is_firefly_account(existing_account):
@@ -2601,9 +2638,12 @@ class AccountService:
         defer_invalid_removal: bool = True,
     ) -> dict[str, Any]:
         access_tokens = list(dict.fromkeys(token for token in access_tokens if token))
+        selected = [token for token in access_tokens if self.account_scheduling_allowed(self.get_account(token) or {})]
+        skipped_cross_site = len(access_tokens) - len(selected)
+        access_tokens = selected
         if not access_tokens:
             items = self.list_accounts()
-            result = {"refreshed": 0, "errors": [], "items": items, "relogined": 0}
+            result = {"refreshed": 0, "skipped_cross_site": skipped_cross_site, "errors": [], "items": items, "relogined": 0}
             if progress_id:
                 self.finish_refresh_progress(progress_id, result)
             return result
@@ -2672,6 +2712,7 @@ class AccountService:
 
         result = {
             "refreshed": refreshed,
+            "skipped_cross_site": skipped_cross_site,
             "errors": errors,
             "items": self.list_accounts(),
             "relogined": relogined,
@@ -2708,6 +2749,12 @@ class AccountService:
                 errors.append({"token": anonymize_token(token), "error": "账号不存在"})
                 if progress_id:
                     self.update_relogin_progress(progress_id, token, "跳过", "账号不存在")
+                continue
+
+            if not self.account_scheduling_allowed(account):
+                skipped += 1
+                if progress_id:
+                    self.update_relogin_progress(progress_id, token, "跳过", "账号归属测试站，主站不重新登录")
                 continue
 
             email = str(account.get("email") or "").strip()
@@ -2819,7 +2866,9 @@ class AccountService:
         limited = sum(1 for a in items if a.get("status") == "限流")
         abnormal = sum(1 for a in items if a.get("status") == "异常")
         disabled = sum(1 for a in items if a.get("status") == "禁用")
-        total_quota = sum(max(0, int(a.get("quota") or 0)) for a in items if a.get("status") == "正常")
+        ownership = [self.account_ownership(a) for a in items]
+        local_active = [a for a, owned in zip(items, ownership) if a.get("status") == "正常" and not owned["cross_site_blocked"]]
+        total_quota = sum(max(0, int(a.get("quota") or 0)) for a in local_active)
         total_success = sum(int(a.get("success") or 0) for a in items)
         total_fail = sum(int(a.get("fail") or 0) for a in items)
         by_type = {}
@@ -2834,6 +2883,9 @@ class AccountService:
             "abnormal": abnormal,
             "disabled": disabled,
             "total_quota": total_quota,
+            "schedulable_accounts": len(local_active),
+            "cross_site_duplicate": sum(o["cross_site_duplicate"] for o in ownership),
+            "cross_site_blocked": sum(o["cross_site_blocked"] for o in ownership),
             "total_success": total_success,
             "total_fail": total_fail,
             "by_type": by_type,
